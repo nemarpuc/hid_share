@@ -59,6 +59,33 @@ if(WIN32)
   target_link_libraries(hid_share_daemon_lib PRIVATE shell32 ole32)
 endif()
 
+# The daemon's tray icon (src/tray/tray.hpp).
+add_library(hid_share_tray STATIC tray/icon.cpp)
+target_include_directories(hid_share_tray PUBLIC tray)
+target_compile_features(hid_share_tray PUBLIC cxx_std_20)
+if(WIN32)
+  target_sources(hid_share_tray PRIVATE tray/windows.cpp)
+  target_link_libraries(hid_share_tray PRIVATE user32 gdi32 shell32)
+elseif(APPLE)
+  target_sources(hid_share_tray PRIVATE tray/macos.mm)
+  target_link_libraries(hid_share_tray PRIVATE "-framework AppKit")
+else()
+  target_sources(hid_share_tray PRIVATE tray/linux.cpp)
+  # The StatusNotifierItem speaks D-Bus through sd-bus; without libsystemd the
+  # daemon simply has no tray icon.
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(HID_SHARE_SYSTEMD IMPORTED_TARGET libsystemd)
+  endif()
+  if(HID_SHARE_SYSTEMD_FOUND)
+    target_compile_definitions(hid_share_tray PRIVATE HID_SHARE_HAVE_SD_BUS)
+    target_link_libraries(hid_share_tray PRIVATE PkgConfig::HID_SHARE_SYSTEMD)
+  else()
+    message(STATUS "libsystemd not found: the daemon is built without a tray icon")
+  endif()
+endif()
+hid_share_warnings(hid_share_tray)
+
 # aoahid_adb_proxy v0.1.0 (MIT), vendored unmodified from
 # github.com/nemarpuc/aoahid_adb_proxy at bff5aaa. It needs libaoahid 0.2. It is built
 # apart from the rest so the project's warning flags do not apply to it.

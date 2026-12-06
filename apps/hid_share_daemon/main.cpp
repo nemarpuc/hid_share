@@ -7,9 +7,13 @@
 // --worker, which does the work, and starts the worker again whenever it ends
 // other than through `quit` (a crash included). The system gives the keyboard
 // and mouse back when a process ends, so a crash never leaves them taken.
+//
+// The supervisor also shows the tray icon (src/tray), which opens the window.
 #include "control.hpp"
 #include "daemon.hpp"
 #include "paths.hpp"
+#include "process.hpp"
+#include "tray.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -18,6 +22,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <string>
 #include <thread>
 
@@ -239,6 +244,58 @@ int supervise(const sigset_t& signals) {
 
 #endif
 
+// Opens the window. On Windows the daemon runs as administrator while the
+// window need not: Explorer starts it, as the user's own programs are started.
+void open_window() {
+    const std::filesystem::path folder =
+        std::filesystem::path(hids::executable_path()).parent_path();
+#ifdef _WIN32
+    const std::filesystem::path gui = folder / "hid_share_gui.exe";
+    char windows[MAX_PATH];
+    const UINT length = GetWindowsDirectoryA(windows, MAX_PATH);
+    const std::string explorer = length != 0 && length < MAX_PATH
+                                     ? (std::filesystem::path(windows) / "explorer.exe").string()
+                                     : std::string("explorer.exe");
+    const bool started =
+        std::filesystem::exists(gui) && hids::spawn_detached({explorer, gui.string()});
+#else
+    const std::filesystem::path gui = folder / "hid_share_gui";
+    const bool started = std::filesystem::exists(gui) && hids::spawn_detached({gui.string()});
+#endif
+    if (!started)
+        supervisor_log("the window could not be opened: " + gui.string());
+}
+
+// Asks the worker to quit; the supervisor then ends and takes the icon away.
+void request_quit() {
+    std::thread([] {
+        std::string ignored;
+        static_cast<void>(hids::control_request("quit", ignored));
+    }).detach();
+}
+
+// Runs `supervise` on a thread of its own while this thread shows the tray
+// icon (macOS wants it on the main thread). Without a tray it just waits.
+int with_tray(const std::function<int()>& supervise_fn) {
+    std::atomic<int> code{0};
+    std::thread worker([&] {
+        code.store(supervise_fn());
+        hids::stop_tray();
+    });
+    hids::TrayActions actions;
+    actions.open = [] {
+        hids::reap_detached();
+        open_window();
+    };
+    actions.quit = request_quit;
+    std::string why;
+    const bool shown = hids::run_tray(actions, why);
+    if (!why.empty())
+        supervisor_log(std::string(shown ? "tray: " : "no tray icon: ") + why);
+    worker.join();
+    return code.load();
+}
+
 } // namespace
 
 int main(const int argc, char** argv) {
@@ -264,7 +321,7 @@ int main(const int argc, char** argv) {
         std::ofstream fresh(log_path(), std::ios::trunc);
     }
 #ifdef _WIN32
-    return supervise();
+    return with_tray([] { return supervise(); });
 #else
     sigset_t signals;
     sigemptyset(&signals);
@@ -273,6 +330,6 @@ int main(const int argc, char** argv) {
     sigaddset(&signals, SIGHUP);
     pthread_sigmask(SIG_BLOCK, &signals, nullptr);
     std::signal(SIGPIPE, SIG_IGN);
-    return supervise(signals);
+    return with_tray([&signals] { return supervise(signals); });
 #endif
 }

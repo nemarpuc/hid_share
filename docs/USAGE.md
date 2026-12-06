@@ -2,19 +2,19 @@
 
 Three programs:
 
-- `hid_share_daemon` does the work. It watches the keyboard for shortcuts, opens the devices that have a file whenever they are plugged in, and sends the input to the one that has it. It has no window.
-- `hid_share_gui` shows what the daemon sees and sends it commands. Closing it leaves the daemon running.
+- `hid_share_daemon` does the work. It watches the keyboard for shortcuts, opens the devices that have a file whenever they are plugged in, and sends the input to the one that has it. It has no window, only a tray icon: clicking it opens `hid_share_gui`; its menu (Windows, macOS) also stops the daemon.
+- `hid_share_gui` shows what the daemon sees and sends it commands. Closing it leaves the daemon running. Opening it again shows the window already open.
 - `hid_share COMMAND` sends one command from a terminal.
 
 Only one daemon runs per user; starting a second one does nothing. If it crashes it is started again ([PLATFORMS.md](PLATFORMS.md)). On Windows it asks for administrator rights when it starts.
 
 ## Adding a device
 
-**A board (MIM):** flash the libmimusb firmware of the same minor version as the library, wire it to this computer's serial port and plug its USB side into the other machine. Press the refresh icon (it searches every serial port once), then **Add**. The board announces itself as `hid_share` with the pid.codes test id 1209:0001; to change that, edit `[usb]` in its file ([CONFIG.md](CONFIG.md)) and press **Reload**.
+**A board (MIM):** flash the libmimusb firmware of the same minor version as the library, wire it to this computer's serial port and plug its USB side into the other machine. Press **Look for devices** (it searches every serial port once), then **Add**. The board announces itself as `hid_share` with the pid.codes test id 1209:0001; to change that, edit `[usb]` in its file ([CONFIG.md](CONFIG.md)) and press **Reload**.
 
-**A phone (AOA):** install libaoahid's udev rule on Linux, or a WinUSB driver on Windows ([libaoahid PORTING.md](https://github.com/nemarpuc/libaoahid/blob/main/docs/PORTING.md)). Plug the phone in, press the refresh icon, then **Add**.
+**A phone (AOA):** install libaoahid's udev rule on Linux, or a WinUSB driver on Windows ([libaoahid PORTING.md](https://github.com/nemarpuc/libaoahid/blob/main/docs/PORTING.md)). Plug the phone in, press **Look for devices**, then **Add**.
 
-A device that has a file is opened whenever it is plugged in. Its switch turns that off without forgetting it; **Forget** deletes its file.
+A device that has a file is opened whenever it is plugged in, also right after login when the daemon starts at login. Its switch turns that off without forgetting it; **Forget** deletes its file. **Connect known devices automatically** off (`auto_connect = false`) opens devices only when **Look for devices** is pressed.
 
 ## Shortcuts
 
@@ -48,6 +48,7 @@ While the daemon holds a phone, `adb` cannot open it. Set `proxy = true` under `
 | `rescan` | look for phones and search the serial ports for boards |
 | `reload` | read the files again |
 | `autostart on\|off` | start the daemon at login |
+| `autoconnect on\|off` | open known devices as soon as they are found, or only on `rescan` |
 | `quit` | stop the daemon |
 
 The daemon's log is `daemon.log` in the settings folder, started over on every run; the window shows its end.
@@ -56,6 +57,6 @@ The daemon's log is `daemon.log` in the settings folder, started over on every r
 
 - Unit tests: the files, shortcuts, and the edit that keeps a file's comments.
 - `hid_share.board`: a board against libmimusb's simulated board (the firmware core run on this PC): it attaches with the ids from its file, and mouse, keyboard and media reports arrive.
-- `hid_share.daemon`: the daemon end to end against the simulated board and a stand-in keyboard backend: a shortcut takes the input and gives it back, keys reach the board only while it has the input, the shortcut's own keys never do, a recorded shortcut is written to the file, the window's switch command works, and volume up reaches the board and is released.
-- The daemon on Linux without the `input` group: it keeps running, answers commands and names the fix. Killed with SIGSEGV or SIGABRT, it is started again within a second; `quit` and SIGTERM stop it for good; `autostart on|off` writes and removes the autostart entry.
+- `hid_share.daemon`: the daemon end to end against the simulated board and a stand-in keyboard backend: a shortcut takes the input and gives it back, keys reach the board only while it has the input, the shortcut's own keys never do, a recorded shortcut is written to the file, the window's switch command works, volume up reaches the board and is released, and with `autoconnect off` a daemon started again leaves the board alone until `rescan`. The control endpoint answers `status` while a slow command is still running.
+- The daemon on Linux without the `input` group: it keeps running, answers commands and names the fix. Killed with SIGSEGV or SIGABRT, it is started again within a second; `quit` and SIGTERM stop it for good; `autostart on|off` writes and removes the autostart entry. The tray icon shows in an Xfce panel, clicking it opens the window, it goes away with `quit` and SIGTERM, and stays through a worker restart.
 - **Not tested:** the `evdev`, `windows` and `macos` keyboard backends with a real keyboard; the administrator prompt, the elevated pipe and the logon task on real Windows (built in CI only); a real board, phone or target machine; any game.

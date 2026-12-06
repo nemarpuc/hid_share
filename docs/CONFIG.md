@@ -39,6 +39,7 @@ Shortcut names: `ctrl`, `shift`, `alt`, `meta` (`win`, `cmd`), joined with `+`; 
 
 | Section | Key | Default | |
 |---|---|---|---|
+| `[daemon]` | `auto_connect` | `true` | open a device that has a file as soon as it is found (also right after login); `false`: only on **Look for devices** |
 | `[adb]` | `kill_server` | `true` | stop the adb server so a proxy can take a phone |
 | | `path` | `adb` | the adb program |
 | | `first_port` | `6555` | the first proxy port |

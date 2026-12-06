@@ -71,6 +71,34 @@ void write_all(const int fd, const std::string& text) {
 
 } // namespace
 
+void ControlServer::spawn(const std::intptr_t connection) {
+    const std::lock_guard<std::mutex> lock(clients_mutex_);
+    for (auto each = clients_.begin(); each != clients_.end();) {
+        if (each->done->load()) {
+            each->thread.join();
+            each = clients_.erase(each);
+        } else {
+            ++each;
+        }
+    }
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    clients_.push_back({std::thread([this, connection, done] {
+                            answer(connection);
+                            done->store(true);
+                        }),
+                        done});
+}
+
+void ControlServer::join_clients() {
+    std::vector<Client> clients;
+    {
+        const std::lock_guard<std::mutex> lock(clients_mutex_);
+        clients.swap(clients_);
+    }
+    for (Client& client : clients)
+        client.thread.join();
+}
+
 #ifdef _WIN32
 
 std::string ControlServer::start(Handler handler) {
@@ -211,50 +239,60 @@ void ControlServer::serve() {
             }
         }
         if (connected) {
-            std::string line;
-            char chunk[512];
-            for (;;) {
-                DWORD got = 0;
-                OVERLAPPED reading{};
-                reading.hEvent = event;
-                ResetEvent(event);
-                if (!ReadFile(pipe, chunk, sizeof chunk, &got, &reading) &&
-                    (GetLastError() != ERROR_IO_PENDING || !finish(pipe, reading, got, stop)))
-                    break;
-                line.append(chunk, got);
-                if (got == 0 || line.find('\n') != std::string::npos ||
-                    line.size() > longest_command)
-                    break;
-            }
-            const size_t end = line.find('\n');
-            if (end != std::string::npos) {
-                line.resize(end);
-                if (!line.empty() && line.back() == '\r')
-                    line.pop_back();
-                const std::string answer = handler_(line);
-                DWORD wrote = 0;
-                OVERLAPPED writing{};
-                writing.hEvent = event;
-                ResetEvent(event);
-                if (!WriteFile(pipe, answer.data(), static_cast<DWORD>(answer.size()), &wrote,
-                               &writing) &&
-                    GetLastError() == ERROR_IO_PENDING)
-                    static_cast<void>(finish(pipe, writing, wrote, stop));
-                // The client closes its end once it has read the answer; until then
-                // disconnecting would throw the answer away. FlushFileBuffers would
-                // wait for that without a limit.
-                DWORD ignored = 0;
-                OVERLAPPED closing{};
-                closing.hEvent = event;
-                ResetEvent(event);
-                if (!ReadFile(pipe, chunk, sizeof chunk, &ignored, &closing) &&
-                    GetLastError() == ERROR_IO_PENDING)
-                    static_cast<void>(finish(pipe, closing, ignored, stop));
-            }
+            spawn(reinterpret_cast<std::intptr_t>(pipe));
+            continue;
         }
-        DisconnectNamedPipe(pipe);
         CloseHandle(pipe);
     }
+    CloseHandle(event);
+}
+
+void ControlServer::answer(const std::intptr_t connection) {
+    const auto pipe = reinterpret_cast<HANDLE>(connection);
+    const HANDLE stop = static_cast<HANDLE>(stop_event_);
+    const HANDLE event = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+    std::string line;
+    char chunk[512];
+    for (;;) {
+        DWORD got = 0;
+        OVERLAPPED reading{};
+        reading.hEvent = event;
+        ResetEvent(event);
+        if (!ReadFile(pipe, chunk, sizeof chunk, &got, &reading) &&
+            (GetLastError() != ERROR_IO_PENDING || !finish(pipe, reading, got, stop)))
+            break;
+        line.append(chunk, got);
+        if (got == 0 || line.find('\n') != std::string::npos || line.size() > longest_command)
+            break;
+    }
+    const size_t end = line.find('\n');
+    if (end != std::string::npos) {
+        line.resize(end);
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        // The NUL tells the client the answer is complete: a pipe has no
+        // half-close, so it cannot wait for the end of the stream.
+        std::string text = handler_(line);
+        text.push_back('\0');
+        DWORD wrote = 0;
+        OVERLAPPED writing{};
+        writing.hEvent = event;
+        ResetEvent(event);
+        if (!WriteFile(pipe, text.data(), static_cast<DWORD>(text.size()), &wrote, &writing) &&
+            GetLastError() == ERROR_IO_PENDING)
+            static_cast<void>(finish(pipe, writing, wrote, stop));
+        // Disconnecting before the client has read the answer would throw it
+        // away; the client closes its end as soon as it has the NUL.
+        DWORD ignored = 0;
+        OVERLAPPED closing{};
+        closing.hEvent = event;
+        ResetEvent(event);
+        if (!ReadFile(pipe, chunk, sizeof chunk, &ignored, &closing) &&
+            GetLastError() == ERROR_IO_PENDING)
+            static_cast<void>(finish(pipe, closing, ignored, stop));
+    }
+    DisconnectNamedPipe(pipe);
+    CloseHandle(pipe);
     CloseHandle(event);
 }
 
@@ -264,6 +302,7 @@ void ControlServer::stop() {
     stopping_.store(true);
     SetEvent(static_cast<HANDLE>(stop_event_));
     thread_.join();
+    join_clients();
     CloseHandle(static_cast<HANDLE>(stop_event_));
     stop_event_ = nullptr;
 }
@@ -282,9 +321,13 @@ bool control_request(const std::string& line, std::string& answer) {
     answer.clear();
     char chunk[4096];
     DWORD got = 0;
-    while (ReadFile(pipe, chunk, sizeof chunk, &got, nullptr) && got != 0)
+    while (answer.find('\0') == std::string::npos &&
+           ReadFile(pipe, chunk, sizeof chunk, &got, nullptr) && got != 0)
         answer.append(chunk, got);
     CloseHandle(pipe);
+    const size_t end = answer.find('\0');
+    if (end != std::string::npos)
+        answer.resize(end);
     return true;
 }
 
@@ -329,24 +372,32 @@ void ControlServer::serve() {
         const int client = accept(listener_, nullptr, nullptr);
         if (client < 0)
             continue;
-        std::string line;
-        char chunk[512];
-        while (line.find('\n') == std::string::npos && line.size() <= longest_command) {
-            pollfd reading{client, POLLIN, 0};
-            if (poll(&reading, 1, client_timeout_ms) <= 0)
-                break;
-            const ssize_t got = recv(client, chunk, sizeof chunk, 0);
-            if (got <= 0)
-                break;
-            line.append(chunk, static_cast<size_t>(got));
-        }
-        const size_t end = line.find('\n');
-        if (end != std::string::npos) {
-            line.resize(end);
-            write_all(client, handler_(line));
-        }
-        close(client);
+        static_cast<void>(fcntl(client, F_SETFD, FD_CLOEXEC));
+        spawn(client);
     }
+}
+
+void ControlServer::answer(const std::intptr_t connection) {
+    const int client = static_cast<int>(connection);
+    std::string line;
+    char chunk[512];
+    while (line.find('\n') == std::string::npos && line.size() <= longest_command) {
+        pollfd reading{client, POLLIN, 0};
+        if (poll(&reading, 1, client_timeout_ms) <= 0)
+            break;
+        const ssize_t got = recv(client, chunk, sizeof chunk, 0);
+        if (got <= 0)
+            break;
+        line.append(chunk, static_cast<size_t>(got));
+    }
+    const size_t end = line.find('\n');
+    if (end != std::string::npos) {
+        line.resize(end);
+        std::string text = handler_(line);
+        text.push_back('\0');
+        write_all(client, text);
+    }
+    close(client);
 }
 
 void ControlServer::stop() {
@@ -356,6 +407,7 @@ void ControlServer::stop() {
     const char byte = 0;
     static_cast<void>(!write(wake_[1], &byte, 1));
     thread_.join();
+    join_clients();
     close(listener_);
     close(wake_[0]);
     close(wake_[1]);
@@ -394,6 +446,9 @@ bool control_request(const std::string& line, std::string& answer) {
         break;
     }
     close(fd);
+    const size_t end = answer.find('\0');
+    if (end != std::string::npos)
+        answer.resize(end);
     return true;
 }
 

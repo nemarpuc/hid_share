@@ -303,6 +303,11 @@ std::string parse_globals(const std::string_view text, Config& out, std::string*
         read_ini(text, ignored,
                  [&](const std::string_view section, const std::string_view key,
                      const std::string_view value) {
+                     if (section == "daemon") {
+                         if (key == "auto_connect")
+                             return taken(to_bool(value, config.auto_connect));
+                         return Take::unknown;
+                     }
                      if (section != "adb")
                          return Take::unknown;
                      if (key == "kill_server")
@@ -323,6 +328,8 @@ std::string parse_globals(const std::string_view text, Config& out, std::string*
 
 std::string format_globals(const Config& c) {
     Writer out;
+    out.section("daemon");
+    out.put("auto_connect", yes_no(c.auto_connect));
     out.section("adb");
     out.put("kill_server", yes_no(c.adb_kill_server));
     out.put("path", c.adb_path);

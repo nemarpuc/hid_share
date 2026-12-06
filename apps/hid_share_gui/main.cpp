@@ -11,9 +11,47 @@
 #include <imgui_impl_glfw.h>
 #include <imgui_impl_opengl3.h>
 
+#include "paths.hpp"
+
 #include <algorithm>
+#include <filesystem>
+#include <memory>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
+
+namespace {
+
+// One window per user: opening it again (from the tray) shows the open one.
+// True when this process is the first.
+bool first_instance() {
+#ifdef _WIN32
+    static_cast<void>(CreateMutexA(nullptr, FALSE, "Local\\hid_share_gui"));
+    if (GetLastError() != ERROR_ALREADY_EXISTS)
+        return true;
+    if (const HWND open = FindWindowW(nullptr, L"hid_share")) {
+        ShowWindow(open, IsIconic(open) ? SW_RESTORE : SW_SHOW);
+        SetForegroundWindow(open);
+    }
+    return false;
+#else
+    const std::string path = (std::filesystem::path(hids::settings_dir()) / ".gui.lock").string();
+    const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    // Kept open (and locked) until the process ends.
+    return fd < 0 || flock(fd, LOCK_EX | LOCK_NB) == 0;
+#endif
+}
+
+} // namespace
 
 int main() {
+    if (!first_instance())
+        return 0;
     if (glfwInit() == GLFW_FALSE)
         return 1;
 #ifdef __APPLE__
@@ -28,8 +66,7 @@ int main() {
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 0);
 #endif
     glfwWindowHint(GLFW_SCALE_TO_MONITOR, GLFW_TRUE);
-    GLFWwindow* window =
-        glfwCreateWindow(720, 560, "hid_share " HID_SHARE_VERSION, nullptr, nullptr);
+    GLFWwindow* window = glfwCreateWindow(720, 600, "hid_share", nullptr, nullptr);
     if (window == nullptr) {
         glfwTerminate();
         return 1;
@@ -48,23 +85,25 @@ int main() {
     ImGui_ImplOpenGL3_Init(shader_version);
 
     gui::App app;
+    auto talker = std::make_unique<gui::Talker>([] { glfwPostEmptyEvent(); });
+    app.talker = talker.get();
     app.program_dir = gui::program_directory();
-    gui::poll(app, glfwGetTime());
     // Nothing to set up: the daemon is started when it is not running.
-    if (!app.running)
-        gui::start_daemon(app, glfwGetTime());
+    bool asked = false;
 
     while (glfwWindowShouldClose(window) == GLFW_FALSE) {
-        if (glfwGetWindowAttrib(window, GLFW_ICONIFIED) == GLFW_TRUE) {
+        // The talker wakes the loop when the daemon has answered.
+        if (glfwGetWindowAttrib(window, GLFW_ICONIFIED) == GLFW_TRUE)
             glfwWaitEvents();
-            continue;
-        }
-        glfwWaitEventsTimeout(gui::poll_seconds);
+        else
+            glfwWaitEventsTimeout(0.5);
         const double now = glfwGetTime();
-        if (now >= app.next_poll) {
-            hids::reap_detached();
-            gui::poll(app, now);
-            app.next_poll = now + gui::poll_seconds;
+        hids::reap_detached();
+        gui::update(app, now);
+        if (!asked && app.known) {
+            asked = true;
+            if (!app.running)
+                gui::start_daemon(app, now);
         }
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
@@ -81,6 +120,8 @@ int main() {
         glfwSwapBuffers(window);
     }
 
+    // Stopped while GLFW, which it wakes, is still there.
+    talker.reset();
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplGlfw_Shutdown();
     ImGui::DestroyContext();

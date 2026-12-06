@@ -17,6 +17,8 @@
 #endif
 
 #include <algorithm>
+#include <cfloat>
+#include <chrono>
 #include <fstream>
 #include <sstream>
 
@@ -40,25 +42,14 @@ std::string device_value(const App& app, const std::string& serial, const char* 
     return value(app, "device." + serial + "." + key);
 }
 
-// Sends a command; shows its error, if any, at the bottom.
+// Sends a command; its answer arrives through update().
 void send(App& app, const std::string& line) {
-    std::string answer;
-    if (!hids::control_request(line, answer)) {
-        app.message = "The daemon is not running.";
-        app.failed = true;
-        return;
-    }
-    while (!answer.empty() && answer.back() == '\n')
-        answer.pop_back();
-    app.failed = answer.rfind("error=", 0) == 0;
-    app.message = app.failed ? answer.substr(6) : std::string();
-    app.next_poll = 0.0;
+    app.talker->send(line);
+    ++app.pending;
 }
 
-void read_log(App& app) {
-    const std::string folder = value(app, "settings");
-    std::ifstream file(std::filesystem::path(folder.empty() ? hids::settings_dir() : folder) /
-                       "daemon.log");
+std::vector<std::string> read_log(const std::filesystem::path& folder) {
+    std::ifstream file(folder / "daemon.log");
     std::vector<std::string> lines;
     std::string line;
     while (std::getline(file, line))
@@ -66,7 +57,18 @@ void read_log(App& app) {
     const size_t keep = 200;
     if (lines.size() > keep)
         lines.erase(lines.begin(), lines.end() - static_cast<std::ptrdiff_t>(keep));
-    app.log = std::move(lines);
+    return lines;
+}
+
+// The next item goes at the right edge of the window, `width` wide.
+void at_right(const float width) { ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - width); }
+
+// A toggle on a line of framed widgets, centred on it.
+bool framed_toggle(const char* id, bool* on) {
+    const float shift = (ImGui::GetFrameHeight() - look::px(20.0F)) / 2.0F;
+    if (shift > 0.0F)
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + shift);
+    return look::toggle(id, on);
 }
 
 void open_folder(const std::string& path) {
@@ -79,6 +81,7 @@ void open_folder(const std::string& path) {
 #endif
 }
 
+// One device: a row of the table, and a line of details under it.
 void draw_device(App& app, const std::string& serial) {
     ImGui::PushID(serial.c_str());
     const std::string state = device_value(app, serial, "state");
@@ -87,26 +90,36 @@ void draw_device(App& app, const std::string& serial) {
     const bool enabled = device_value(app, serial, "enabled") != "no";
     const bool learning = value(app, "learning") == serial;
 
-    ImGui::TextUnformatted(active ? "[>]" : connected ? "[x]" : enabled ? "[ ]" : "[-]");
-    ImGui::SameLine();
-    const std::string title =
-        device_value(app, serial, "name") + "  (" + device_value(app, serial, "link") + ")";
+    ImGui::TableNextRow();
+    ImGui::TableSetColumnIndex(0);
+    ImGui::AlignTextToFramePadding();
+    const std::string title = std::string(active      ? "[>] "
+                                          : connected ? "[x] "
+                                          : enabled   ? "[ ] "
+                                                      : "[-] ") +
+                              device_value(app, serial, "name") + "  (" +
+                              device_value(app, serial, "link") + ")";
     ImGui::TextUnformatted(title.c_str());
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s\n[>] has the input  [x] connected  [ ] not connected  [-] off",
+                          serial.c_str());
 
-    ImGui::SameLine(ImGui::GetContentRegionAvail().x - look::px(150.0F) +
-                    ImGui::GetCursorStartPos().x);
+    ImGui::TableSetColumnIndex(1);
     ImGui::BeginDisabled(!connected);
-    if (ImGui::Button(active ? "Back to PC" : "Switch", ImVec2(look::px(100.0F), 0.0F)))
+    if (ImGui::Button(active ? "Back to PC" : "Switch", ImVec2(-FLT_MIN, 0.0F)))
         send(app, active ? "pc" : "switch " + serial);
     ImGui::EndDisabled();
-    ImGui::SameLine();
+
+    ImGui::TableSetColumnIndex(2);
     bool on = enabled;
-    if (look::toggle("enabled", &on))
+    if (framed_toggle("enabled", &on))
         send(app, "enable " + serial + (on ? " on" : " off"));
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip(on ? "On: opened whenever it is plugged in" : "Off: left alone");
+        ImGui::SetTooltip(on ? "On: connected whenever it is plugged in" : "Off: left alone");
 
-    ImGui::Indent(look::px(30.0F));
+    ImGui::TableNextRow();
+    ImGui::TableSetColumnIndex(0);
+    ImGui::Indent(look::px(28.0F));
     const std::string key = device_value(app, serial, "switch_key");
     ImGui::AlignTextToFramePadding();
     if (learning)
@@ -144,13 +157,24 @@ void draw_device(App& app, const std::string& serial) {
     }
     const std::string status = device_value(app, serial, "status");
     const std::string adb = device_value(app, serial, "adb");
+    ImGui::PushTextWrapPos(0.0F);
     if (!status.empty())
         look::dim(status.c_str());
     if (!adb.empty())
         look::dim(("ADB: " + adb).c_str());
-    ImGui::Unindent(look::px(30.0F));
-    ImGui::Separator();
+    ImGui::PopTextWrapPos();
+    ImGui::Unindent(look::px(28.0F));
     ImGui::PopID();
+}
+
+// A setting: its label at the left, a toggle at the right edge.
+bool setting(const char* label, const char* tip, bool* on) {
+    look::row(label, tip, look::px(40.0F));
+    ImGui::PushID(label);
+    const bool clicked = framed_toggle("toggle", on);
+    ImGui::PopID();
+    look::row_end();
+    return clicked;
 }
 
 } // namespace
@@ -207,20 +231,131 @@ void start_daemon(App& app, const double now) {
         return;
     }
 #endif
-    app.starting_until = now + 5.0;
-    app.next_poll = now + 0.3;
+    // Windows' prompt may wait for the user; the window says "starting" meanwhile.
+    app.starting_until = now + 30.0;
+    app.talker->refresh();
 }
 
-void poll(App& app, const double now) {
-    std::string answer;
-    app.running = hids::control_request("status", answer);
+Talker::Talker(std::function<void()> wake) : wake_(std::move(wake)) {
+    thread_ = std::thread([this] { loop(); });
+}
+
+Talker::~Talker() {
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        stop_ = true;
+    }
+    signal_.notify_all();
+    thread_.join();
+}
+
+void Talker::send(const std::string& line) {
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        queue_.push_back(line);
+    }
+    signal_.notify_all();
+}
+
+void Talker::refresh() {
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        refresh_ = true;
+    }
+    signal_.notify_all();
+}
+
+Talker::News Talker::take() {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    News out = std::move(news_);
+    news_ = News{};
+    news_.running = out.running;
+    out.pending = queue_.size() + (sending_ ? 1 : 0);
+    return out;
+}
+
+void Talker::loop() {
+    auto last_log = std::chrono::steady_clock::time_point{};
+    std::unique_lock<std::mutex> lock(mutex_);
+    for (;;) {
+        signal_.wait_for(lock, std::chrono::duration<double>(poll_seconds),
+                         [this] { return stop_ || refresh_ || !queue_.empty(); });
+        if (stop_)
+            return;
+        refresh_ = false;
+        std::string command;
+        if (!queue_.empty()) {
+            command = std::move(queue_.front());
+            queue_.pop_front();
+            sending_ = true;
+        }
+        lock.unlock();
+        std::string answer;
+        bool answered = true;
+        if (!command.empty())
+            answered = hids::control_request(command, answer);
+        // The status after every command, so its effect is seen at once.
+        std::string status;
+        const bool running = hids::control_request("status", status);
+        std::vector<std::string> log;
+        bool log_read = false;
+        const auto clock = std::chrono::steady_clock::now();
+        if (clock - last_log >= std::chrono::seconds(1) || !command.empty()) {
+            std::string folder;
+            std::istringstream lines(status);
+            std::string line;
+            while (std::getline(lines, line)) {
+                if (line.rfind("settings=", 0) == 0)
+                    folder = line.substr(9);
+            }
+            log = read_log(folder.empty() ? hids::settings_dir() : folder);
+            log_read = true;
+            last_log = clock;
+        }
+        lock.lock();
+        sending_ = false;
+        if (!command.empty()) {
+            news_.answers.emplace_back(command, answered ? answer : std::string());
+            news_.answered_any = true;
+        }
+        news_.fresh = true;
+        news_.running = running;
+        news_.status = std::move(status);
+        if (log_read)
+            news_.log = std::move(log);
+        lock.unlock();
+        wake_();
+        lock.lock();
+    }
+}
+
+void update(App& app, const double) {
+    Talker::News news = app.talker->take();
+    app.pending = news.pending;
+    for (auto& [command, answer] : news.answers) {
+        while (!answer.empty() && answer.back() == '\n')
+            answer.pop_back();
+        if (answer.empty() && command != "quit") {
+            app.failed = true;
+            app.message = "The daemon did not answer \"" + command + "\".";
+            continue;
+        }
+        app.failed = answer.rfind("error=", 0) == 0;
+        app.message = app.failed ? answer.substr(6) : std::string();
+    }
+    if (!news.log.empty())
+        app.log = std::move(news.log);
+    if (!news.fresh)
+        return;
+    app.known = true;
+    app.running = news.running;
     app.status.clear();
     app.devices.clear();
     app.fresh.clear();
     if (!app.running)
         return;
     app.starting_until = 0.0;
-    std::istringstream lines(answer);
+    std::istringstream lines(news.status);
     std::string line;
     while (std::getline(lines, line)) {
         const size_t equals = line.find('=');
@@ -230,15 +365,13 @@ void poll(App& app, const double now) {
         app.status[key] = line.substr(equals + 1);
         if (key == "autostart")
             app.autostart = app.status[key] == "yes";
+        else if (key == "auto_connect")
+            app.auto_connect = app.status[key] == "yes";
         if (key.rfind("device.", 0) == 0 && key.size() > 12 &&
             key.compare(key.size() - 5, 5, ".name") == 0)
             app.devices.push_back(key.substr(7, key.size() - 12));
         else if (key.rfind("new.", 0) == 0)
             app.fresh.push_back(key.substr(4));
-    }
-    if (now >= app.next_log) {
-        read_log(app);
-        app.next_log = now + 1.0;
     }
 }
 
@@ -250,54 +383,71 @@ void draw(App& app, const double now) {
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
 
-    if (!app.running) {
+    if (!app.known) {
+        ImGui::TextUnformatted("Asking the daemon...");
+    } else if (!app.running) {
+        ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted(now < app.starting_until ? "Starting the daemon..."
                                                         : "The daemon is not running.");
-        if (now >= app.starting_until && ImGui::Button("Start the daemon"))
-            start_daemon(app, now);
+        if (now >= app.starting_until) {
+            ImGui::SameLine();
+            if (ImGui::Button("Start the daemon"))
+                start_daemon(app, now);
+        }
     } else {
         const bool remote = value(app, "state") == "device";
-        ImGui::Text("Input: %s", remote ? "a device" : "this computer");
+        std::string input = remote ? "Input: a device" : "Input: this computer";
         for (const std::string& serial : app.devices) {
-            if (device_value(app, serial, "state") == "active") {
-                ImGui::SameLine();
-                ImGui::Text("(%s)", device_value(app, serial, "name").c_str());
-            }
+            if (device_value(app, serial, "state") == "active")
+                input = "Input: " + device_value(app, serial, "name");
         }
-        ImGui::SameLine(ImGui::GetContentRegionAvail().x - look::px(110.0F) +
-                        ImGui::GetCursorStartPos().x);
-        if (ImGui::Button("Stop daemon", ImVec2(look::px(110.0F), 0.0F)))
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(input.c_str());
+        const float stop_width = look::px(110.0F);
+        at_right(stop_width);
+        if (ImGui::Button("Stop daemon", ImVec2(stop_width, 0.0F)))
             send(app, "quit");
 
         // What keeps it from working, with what to do about it.
+        ImGui::PushTextWrapPos(0.0F);
         for (const char* key : {"capture_error", "usb_error", "config_error", "scan_error"}) {
             const std::string text = value(app, key);
-            if (!text.empty()) {
-                ImGui::PushTextWrapPos(0.0F);
+            if (!text.empty())
                 ImGui::Text("[!] %s", text.c_str());
-                ImGui::PopTextWrapPos();
-            }
         }
         const std::string ignored = value(app, "config_ignored");
-        if (!ignored.empty()) {
-            ImGui::PushTextWrapPos(0.0F);
+        if (!ignored.empty())
             look::dim(("Not used by this version (safe to delete): " + ignored).c_str());
-            ImGui::PopTextWrapPos();
-        }
+        ImGui::PopTextWrapPos();
 
         look::heading("Devices");
-        ImGui::SameLine();
-        if (look::icon_button_refresh("rescan", "Look for phones and boards"))
+        if (ImGui::Button("Look for devices"))
             send(app, "rescan");
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Searches for phones and for boards on every serial port");
+        if (app.pending != 0) {
+            ImGui::SameLine();
+            ImGui::AlignTextToFramePadding();
+            look::dim("working...");
+        }
         if (app.devices.empty() && app.fresh.empty())
-            look::dim("Plug in a phone or a board, then press the refresh button.");
-        for (const std::string& serial : app.devices)
-            draw_device(app, serial);
+            look::dim("Plug in a phone or a board, then press Look for devices.");
+        if (!app.devices.empty() &&
+            ImGui::BeginTable("devices", 3,
+                              ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_PadOuterX)) {
+            ImGui::TableSetupColumn("name", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn("switch", ImGuiTableColumnFlags_WidthFixed, look::px(110.0F));
+            ImGui::TableSetupColumn("enabled", ImGuiTableColumnFlags_WidthFixed, look::px(44.0F));
+            for (const std::string& serial : app.devices)
+                draw_device(app, serial);
+            ImGui::EndTable();
+        }
         for (const std::string& serial : app.fresh) {
             ImGui::PushID(serial.c_str());
-            if (ImGui::Button("Add"))
+            if (ImGui::Button("Add", ImVec2(look::px(60.0F), 0.0F)))
                 send(app, "add " + serial);
             ImGui::SameLine();
+            ImGui::AlignTextToFramePadding();
             ImGui::Text("%s  (%s, %s)", value(app, "new." + serial).c_str(), serial.c_str(),
                         value(app, "new_link." + serial).c_str());
             ImGui::PopID();
@@ -305,22 +455,31 @@ void draw(App& app, const double now) {
     }
 
     look::heading("Settings");
-    bool autostart = app.autostart;
     ImGui::BeginDisabled(!app.running);
-    if (look::toggle("autostart", &autostart)) {
+    bool autostart = app.autostart;
+    if (setting("Start the daemon at login", "It then stays in the tray (notification area)",
+                &autostart)) {
         send(app, std::string("autostart ") + (autostart ? "on" : "off"));
-        app.autostart = autostart && !app.failed;
+        app.autostart = autostart;
+    }
+    bool auto_connect = app.auto_connect;
+    if (setting("Connect known devices automatically",
+                "On: a device with a file is connected as soon as it is found, also right "
+                "after login. Off: only when Look for devices is pressed.",
+                &auto_connect)) {
+        send(app, std::string("autoconnect ") + (auto_connect ? "on" : "off"));
+        app.auto_connect = auto_connect;
     }
     ImGui::EndDisabled();
-    ImGui::SameLine();
-    ImGui::TextUnformatted("Start the daemon at login");
     if (ImGui::Button("Open the settings folder"))
         open_folder(value(app, "settings").empty() ? hids::settings_dir() : value(app, "settings"));
     ImGui::SameLine();
-    look::dim("Device files: device/<serial>.ini (USB ids, names, port). Reload after editing.");
-    ImGui::SameLine();
-    if (ImGui::SmallButton("Reload"))
+    ImGui::BeginDisabled(!app.running);
+    if (ImGui::Button("Reload the files"))
         send(app, "reload");
+    ImGui::EndDisabled();
+    look::dim(
+        "Device files: device/<serial>.ini (USB ids, names, port).  hid_share " HID_SHARE_VERSION);
 
     if (!app.message.empty()) {
         ImGui::PushTextWrapPos(0.0F);
@@ -329,7 +488,8 @@ void draw(App& app, const double now) {
     }
 
     look::heading("Log");
-    ImGui::BeginChild("log", ImVec2(0.0F, 0.0F), ImGuiChildFlags_Borders);
+    ImGui::BeginChild("log", ImVec2(0.0F, 0.0F), ImGuiChildFlags_Borders,
+                      ImGuiWindowFlags_HorizontalScrollbar);
     for (const std::string& line : app.log)
         ImGui::TextUnformatted(line.c_str());
     if (ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 1.0F)

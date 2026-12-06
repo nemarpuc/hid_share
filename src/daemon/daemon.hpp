@@ -94,7 +94,7 @@ class Daemon final : public CaptureHandler {
 
     // A scan that looks for phones too (asked for by the user or a command), and
     // one that searches the serial ports for boards. A USB change asks for neither.
-    void request_scan(bool phones, bool probe_boards);
+    void request_scan(bool phones, bool probe_boards, bool asked = false);
     void wait_scanned();
     void publish_status();
     [[nodiscard]] std::string render_status();
@@ -150,7 +150,10 @@ class Daemon final : public CaptureHandler {
     bool wake_{};
     bool scan_phones_{};
     bool probe_boards_{};
+    // A scan the user asked for: it opens devices even without auto_connect.
+    bool asked_{};
     bool stopping_{};
+    std::atomic<bool> config_auto_connect_{true};
 
     // Whether this program starts at login; asked once, then changed by `autostart`.
     std::atomic<bool> autostart_{};

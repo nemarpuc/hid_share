@@ -26,8 +26,8 @@ ctest --test-dir build
 ## Use
 
 1. Give the permission your system needs once ([docs/PLATFORMS.md](docs/PLATFORMS.md)). On Linux: `sudo usermod -aG input $USER`, then log out and in.
-2. Run `hid_share_gui`. It starts the daemon (on Windows, allow the administrator prompt), which keeps running after the window is closed and is started again if it crashes. Switch on **Start the daemon at login** to have it always there.
-3. Plug a phone or board in, press the refresh icon, then **Add**. It gets the shortcut `ctrl+alt+1` (the next one `ctrl+alt+2`, ...).
+2. Run `hid_share_gui`. It starts the daemon (on Windows, allow the administrator prompt), which keeps running after the window is closed, sits in the tray (bottom right on Windows, the menu bar on macOS) and is started again if it crashes. Click its tray icon to open the window again. Switch on **Start the daemon at login** to have it always there; known devices are then connected right after login (**Connect known devices automatically**).
+3. Plug a phone or board in, press **Look for devices**, then **Add**. It gets the shortcut `ctrl+alt+1` (the next one `ctrl+alt+2`, ...).
 4. Press the shortcut. **Set** records a different one: press it after the button, a key combination or a side mouse button.
 
 Everything else (USB ids and names a board announces, serial port, ADB proxy) is in the device's file: [docs/CONFIG.md](docs/CONFIG.md).

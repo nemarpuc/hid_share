@@ -10,7 +10,9 @@
 #include <iterator>
 #include <mutex>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <sys/stat.h>
 #endif
 
@@ -116,8 +118,15 @@ std::string describe(const mimusb_result result) {
 
 bool port_exists(const std::string& path) {
 #ifdef _WIN32
-    static_cast<void>(path);
-    return true;
+    // A COM port that is plugged in has a DOS device name ("COM5", also given
+    // as \\\\.\\COM5). Opening one that is not would wait for the handshake
+    // timeout on every scan.
+    std::string name = path;
+    const size_t cut = name.find_last_of('\\');
+    if (cut != std::string::npos)
+        name = name.substr(cut + 1);
+    char target[512];
+    return !name.empty() && QueryDosDeviceA(name.c_str(), target, sizeof target) != 0;
 #else
     // Only a character device is a serial port; opening a FIFO would wait for ever.
     struct stat info{};

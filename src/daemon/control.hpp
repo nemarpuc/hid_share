@@ -2,15 +2,20 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace hids {
 
 // Serves one-line commands on the control endpoint: a Unix socket only its
 // owner can open, or a named pipe on Windows. One command per connection;
-// the answer is everything written back before the connection closes.
+// the answer ends with a NUL byte. Each connection is served on a thread of its
+// own, so a slow command (a rescan) never holds up a status request.
 class ControlServer {
   public:
     using Handler = std::function<std::string(const std::string&)>;
@@ -26,9 +31,21 @@ class ControlServer {
 
   private:
     void serve();
+    // Answers one connection; `connection` is a pipe HANDLE or a socket.
+    void answer(std::intptr_t connection);
+    // Runs answer() on a thread of its own, joining the threads that have ended.
+    void spawn(std::intptr_t connection);
+    void join_clients();
+
+    struct Client {
+        std::thread thread;
+        std::shared_ptr<std::atomic<bool>> done;
+    };
 
     Handler handler_;
     std::thread thread_;
+    std::mutex clients_mutex_;
+    std::vector<Client> clients_;
     std::atomic<bool> stopping_{};
 #ifdef _WIN32
     void* stop_event_{};

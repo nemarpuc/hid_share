@@ -54,6 +54,9 @@ struct DeviceConfig {
 };
 
 struct Config {
+    // Connect a device that has a file as soon as it is found (also right after
+    // login); off, only when a scan is asked for.
+    bool auto_connect{true};
     // Stop a running adb server that holds a phone's ADB interface.
     bool adb_kill_server{true};
     // The adb program; empty looks it up on PATH.

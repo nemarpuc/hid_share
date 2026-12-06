@@ -318,11 +318,12 @@ std::string Daemon::reload() {
     config_error_.clear();
     config_ignored_ = ignored;
     rebuild_devices();
-    request_scan(true, false);
+    request_scan(true, false, true);
     return "ok";
 }
 
 void Daemon::rebuild_devices() {
+    config_auto_connect_.store(config_.auto_connect);
     if (active_ >= 0)
         leave();
     std::vector<Device> before = std::move(devices_);
@@ -375,10 +376,11 @@ void Daemon::drop(const size_t index, const std::string& why) {
     publish_status();
 }
 
-void Daemon::request_scan(const bool phones, const bool probe_boards) {
+void Daemon::request_scan(const bool phones, const bool probe_boards, const bool asked) {
     {
         const std::lock_guard<std::mutex> lock(device_mutex_);
         wake_ = true;
+        asked_ = asked_ || asked;
         scan_phones_ = scan_phones_ || phones;
         probe_boards_ = probe_boards_ || probe_boards;
         ++scans_requested_;
@@ -397,11 +399,13 @@ void Daemon::device_loop() {
     bool first = true;
     bool postponed = false;
     bool postponed_phones = false;
+    bool postponed_asked = false;
     auto next_poll = std::chrono::steady_clock::now();
     for (;;) {
         bool woken = first;
         bool phones = false;
         bool probe = false;
+        bool asked = false;
         uint64_t owed = 0;
         {
             std::unique_lock<std::mutex> lock(device_mutex_);
@@ -413,6 +417,8 @@ void Daemon::device_loop() {
             wake_ = false;
             phones = scan_phones_;
             probe = probe_boards_;
+            asked = asked_;
+            asked_ = false;
             owed = scans_requested_;
         }
         first = false;
@@ -452,7 +458,8 @@ void Daemon::device_loop() {
 
         // Without a USB watch the bus is looked at now and then while a device is missing.
         const auto clock = std::chrono::steady_clock::now();
-        const bool poll = !watching_ && !missing.empty() && clock >= next_poll;
+        const bool poll =
+            !watching_ && config_auto_connect_.load() && !missing.empty() && clock >= next_poll;
         if (poll)
             next_poll = clock + poll_period;
         if (!(woken || dropped || postponed || poll))
@@ -460,12 +467,17 @@ void Daemon::device_loop() {
         // A USB change, a drop or a poll looks for phones only when one is configured.
         phones = phones || postponed_phones || (any_phone && (woken || dropped || poll));
         // A scan touches every USB device; it waits while a device has the input.
+        asked = asked || postponed_asked;
         if (remote) {
             postponed = true;
             postponed_phones = phones;
+            postponed_asked = asked;
             continue;
         }
-        postponed = postponed_phones = false;
+        postponed = postponed_phones = postponed_asked = false;
+        // Without automatic connection only an asked-for scan opens a device.
+        if (!config.auto_connect && !asked)
+            missing.clear();
         {
             const std::lock_guard<std::mutex> lock(device_mutex_);
             scan_phones_ = false;
@@ -899,6 +911,7 @@ void Daemon::publish_status() {
     if (learning_ >= 0 && static_cast<size_t>(learning_) < devices_.size())
         out << "learning=" << devices_[static_cast<size_t>(learning_)].config.serial << "\n";
     out << "settings=" << one_line(settings_dir()) << "\n";
+    out << "auto_connect=" << (config_.auto_connect ? "yes" : "no") << "\n";
     for (const TargetInfo& info : new_) {
         out << "new." << info.serial << "=" << one_line(info.product) << "\n";
         out << "new_link." << info.serial << "="
@@ -1015,8 +1028,24 @@ std::string Daemon::command(const std::string& line) {
             answer = add_command(rest);
         } else if (verb == "forget") {
             answer = forget_command(rest);
+        } else if (verb == "autoconnect") {
+            if (rest != "on" && rest != "off") {
+                answer = "error=autoconnect on|off";
+            } else {
+                std::string text;
+                if (!read_file(config_file_path(), text))
+                    text = format_globals(config_);
+                IniText ini(text);
+                ini.set("daemon", "auto_connect", rest == "on" ? "true" : "false");
+                answer = write_file(config_file_path(), ini.str())
+                             ? reload()
+                             : "error=" + config_file_path() + " could not be written";
+                if (answer == "ok")
+                    log_line(rest == "on" ? "known devices connect automatically"
+                                          : "devices connect only when asked");
+            }
         } else if (verb == "rescan") {
-            request_scan(true, true);
+            request_scan(true, true, true);
             answer = "ok";
         } else if (verb == "reload") {
             answer = reload();
@@ -1024,7 +1053,7 @@ std::string Daemon::command(const std::string& line) {
     });
     // What these change is seen by the next status once a scan has run.
     if (answer == "ok" && (verb == "rescan" || verb == "add" || verb == "reload" ||
-                           verb == "enable" || verb == "forget"))
+                           verb == "enable" || verb == "forget" || verb == "autoconnect"))
         wait_scanned();
     return answer;
 }

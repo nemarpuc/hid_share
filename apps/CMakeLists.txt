@@ -1,5 +1,5 @@
 add_executable(hid_share_daemon hid_share_daemon/main.cpp)
-target_link_libraries(hid_share_daemon PRIVATE hid_share_daemon_lib)
+target_link_libraries(hid_share_daemon PRIVATE hid_share_daemon_lib hid_share_tray)
 target_compile_definitions(hid_share_daemon PRIVATE
   HID_SHARE_VERSION="${PROJECT_VERSION}")
 hid_share_warnings(hid_share_daemon)

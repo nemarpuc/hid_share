@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Windows: every request to the daemon took 2 seconds, so the window froze and commands such as **Add** or a switch seemed not to work. The pipe has no half-close: the client waited for the end of the answer while the daemon waited for the client to close. An answer now ends with a NUL byte (on every system).
+- The daemon answers each request on a thread of its own, so `status` is never held up by a slow command (a rescan); the window talks to the daemon on a thread of its own and never waits for it.
+- A tray icon: the notification area on Windows, the menu bar on macOS, a StatusNotifierItem on Linux (needs libsystemd at build time). Clicking it opens the window (one per user; opening it again shows the open one); its menu stops the daemon.
+- New **Connect known devices automatically** (`[daemon] auto_connect`, command `autoconnect on|off`), on by default: known devices are opened as soon as they are found, also right after login. Off, only **Look for devices** opens them.
+- Windows: a board's COM port that is not plugged in is no longer opened on every scan (each try waited for the handshake timeout).
+- The window: the device list lines up in a table, the refresh icon that sat on the heading's line is a **Look for devices** button, and settings are labelled rows with their switch at the right edge.
+
 ## 0.8.2 - 2026-12-06
 
 - **Breaking:** no screen edges any more. The input moves only by a device's shortcut or its button in the window. Gone with them: placement, screen size, calibration, motion and acceleration settings, touch, the `x11`, `portal` and `layer_shell` backends (and with them Wayland, XCB, D-Bus and libei), clone mode and most of the window.
