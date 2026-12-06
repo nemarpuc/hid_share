@@ -311,12 +311,19 @@ class WindowsCapture final : public Capture {
             on_key_code(code, down, false);
         } else if (input.header.dwType == RIM_TYPEMOUSE) {
             const USHORT flags = input.data.mouse.usButtonFlags;
-            static constexpr std::array<std::pair<USHORT, USHORT>, 5> pairs = {
-                std::pair<USHORT, USHORT>{RI_MOUSE_BUTTON_1_DOWN, RI_MOUSE_BUTTON_1_UP},
-                {RI_MOUSE_BUTTON_2_DOWN, RI_MOUSE_BUTTON_2_UP},
-                {RI_MOUSE_BUTTON_3_DOWN, RI_MOUSE_BUTTON_3_UP},
-                {RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP},
-                {RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP}};
+            // The RI_MOUSE_* constants are int; the flags are a USHORT.
+            using Flags = std::pair<USHORT, USHORT>;
+            static constexpr std::array<Flags, 5> pairs = {
+                Flags{static_cast<USHORT>(RI_MOUSE_BUTTON_1_DOWN),
+                      static_cast<USHORT>(RI_MOUSE_BUTTON_1_UP)},
+                Flags{static_cast<USHORT>(RI_MOUSE_BUTTON_2_DOWN),
+                      static_cast<USHORT>(RI_MOUSE_BUTTON_2_UP)},
+                Flags{static_cast<USHORT>(RI_MOUSE_BUTTON_3_DOWN),
+                      static_cast<USHORT>(RI_MOUSE_BUTTON_3_UP)},
+                Flags{static_cast<USHORT>(RI_MOUSE_BUTTON_4_DOWN),
+                      static_cast<USHORT>(RI_MOUSE_BUTTON_4_UP)},
+                Flags{static_cast<USHORT>(RI_MOUSE_BUTTON_5_DOWN),
+                      static_cast<USHORT>(RI_MOUSE_BUTTON_5_UP)}};
             // Raw Input numbers left, right, middle; HID does the same.
             for (size_t index = 0; index < pairs.size(); ++index) {
                 if ((flags & pairs[index].first) != 0)
