@@ -9,7 +9,6 @@
 #include <system_error>
 
 #if defined(_WIN32)
-#include <sddl.h>
 #include <windows.h>
 #else
 #include <cerrno>
@@ -126,10 +125,17 @@ std::string user_sid() {
     std::string buffer(size, '\0');
     std::string text;
     if (size != 0 && GetTokenInformation(token, TokenUser, buffer.data(), size, &size)) {
-        LPSTR sid = nullptr;
-        if (ConvertSidToStringSidA(reinterpret_cast<TOKEN_USER*>(buffer.data())->User.Sid, &sid)) {
-            text = sid;
-            LocalFree(sid);
+        // The SID's text form, S-R-I-S1-S2-..., as ConvertSidToStringSid writes it.
+        const PSID sid = reinterpret_cast<TOKEN_USER*>(buffer.data())->User.Sid;
+        if (IsValidSid(sid)) {
+            const SID_IDENTIFIER_AUTHORITY* authority = GetSidIdentifierAuthority(sid);
+            unsigned long long value = 0;
+            for (const BYTE byte : authority->Value)
+                value = (value << 8) | byte;
+            text = "S-1-" + std::to_string(value);
+            const UCHAR count = *GetSidSubAuthorityCount(sid);
+            for (UCHAR index = 0; index < count; ++index)
+                text += "-" + std::to_string(*GetSidSubAuthority(sid, index));
         }
     }
     CloseHandle(token);
