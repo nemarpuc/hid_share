@@ -40,6 +40,32 @@ std::wstring widen(const std::string& text) {
     return wide;
 }
 
+// The logon task runs the program with administrator rights and no prompt, so
+// the program must sit where only administrators can change it: anything that
+// can replace it would otherwise get those rights. Program Files is such a
+// place by default.
+bool in_program_files(const std::wstring& program) {
+    wchar_t full[MAX_PATH];
+    const DWORD length = GetFullPathNameW(program.c_str(), MAX_PATH, full, nullptr);
+    if (length == 0 || length >= MAX_PATH)
+        return false;
+    const std::wstring path(full, length);
+    for (const wchar_t* name : {L"ProgramW6432", L"ProgramFiles", L"ProgramFiles(x86)"}) {
+        wchar_t root[MAX_PATH];
+        const DWORD size = GetEnvironmentVariableW(name, root, MAX_PATH);
+        if (size == 0 || size >= MAX_PATH)
+            continue;
+        std::wstring prefix(root, size);
+        if (prefix.back() != L'\\')
+            prefix += L'\\';
+        if (path.size() > prefix.size() &&
+            CompareStringOrdinal(path.c_str(), static_cast<int>(prefix.size()), prefix.c_str(),
+                                 static_cast<int>(prefix.size()), TRUE) == CSTR_EQUAL)
+            return true;
+    }
+    return false;
+}
+
 std::wstring xml_escape(const std::wstring& text) {
     std::wstring out;
     for (const wchar_t c : text) {
@@ -136,6 +162,10 @@ std::string set_autostart(const bool on) {
         const DWORD length = GetModuleFileNameW(nullptr, buffer, MAX_PATH);
         if (length == 0 || length >= MAX_PATH)
             return "this program's own path is unknown";
+        if (!in_program_files(std::wstring(buffer, length)))
+            return "to start at login with administrator rights, hid_share has to be in "
+                   "Program Files (for example C:\\Program Files\\hid_share), where only "
+                   "administrators can change it";
         const std::wstring xml = task_xml(std::wstring(buffer, length), widen(user_sid()));
         // schtasks reads the task from a file in UTF-16 with a byte order mark.
         // The file is new (never one that was there, nor a link), and stays open

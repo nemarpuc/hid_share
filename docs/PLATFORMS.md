@@ -20,7 +20,7 @@ Each system has one keyboard backend. It sees every key whatever window has the 
 - Because it runs as administrator, the daemon does not run `adb` (the program a user-writable file names): for the ADB proxy, run `adb kill-server` yourself, then rescan. It also refuses to start when its settings folder has been turned into a link to another folder, since it would write there with administrator rights.
 - `Ctrl+Alt+Del` cannot be taken ([Disabling Shortcut Keys in Games](https://learn.microsoft.com/en-us/windows/win32/dxtecharts/disabling-shortcut-keys-in-games)).
 - Phones need a WinUSB driver ([libaoahid PORTING.md](https://github.com/nemarpuc/libaoahid/blob/main/docs/PORTING.md#windows)).
-- **Start the daemon at login** registers a Task Scheduler task `hid_share_daemon` that runs it at logon with the highest rights, so no prompt appears then ([Task Scheduler schema](https://learn.microsoft.com/en-us/windows/win32/taskschd/task-scheduler-schema)). The task has no time limit, keeps running on battery and runs at normal priority.
+- **Start the daemon at login** registers a Task Scheduler task `hid_share_daemon` that runs it at logon with the highest rights, so no prompt appears then ([Task Scheduler schema](https://learn.microsoft.com/en-us/windows/win32/taskschd/task-scheduler-schema)). The task has no time limit, keeps running on battery and runs at normal priority. Because it gets administrator rights without asking, it is only created when hid_share is installed under Program Files (e.g. `C:\Program Files\hid_share`), where only administrators can replace the program.
 
 ## macOS
 
