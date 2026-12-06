@@ -8,6 +8,10 @@
 #include "capture.hpp"
 
 #include <ApplicationServices/ApplicationServices.h>
+// Volume, playback and brightness keys arrive as system-defined events, read
+// through NSEvent (this file is built as Objective-C++).
+#import <AppKit/AppKit.h>
+#include <IOKit/hidsystem/ev_keymap.h>
 
 #include <bitset>
 #include <mutex>
@@ -40,6 +44,37 @@ constexpr const char* denied_text =
     "no permission to watch the keyboard: turn hid_share_daemon on under System Settings > "
     "Privacy & Security > Accessibility (and Input Monitoring, where it is listed)";
 
+// NX_SYSDEFINED (IOKit/hidsystem/IOLLEvent.h), the event type of the media
+// keys, and the subtype of their events.
+constexpr CGEventType system_defined = static_cast<CGEventType>(14);
+constexpr short aux_control_buttons = 8;
+
+// A media key (NX_KEYTYPE_*) to its Consumer page usage; 0 when it has none.
+uint16_t media_usage(const int key) noexcept {
+    switch (key) {
+    case NX_KEYTYPE_SOUND_UP:
+        return 0x00E9;
+    case NX_KEYTYPE_SOUND_DOWN:
+        return 0x00EA;
+    case NX_KEYTYPE_MUTE:
+        return 0x00E2;
+    case NX_KEYTYPE_PLAY:
+        return 0x00CD;
+    case NX_KEYTYPE_NEXT:
+    case NX_KEYTYPE_FAST:
+        return 0x00B5;
+    case NX_KEYTYPE_PREVIOUS:
+    case NX_KEYTYPE_REWIND:
+        return 0x00B6;
+    case NX_KEYTYPE_BRIGHTNESS_UP:
+        return 0x006F;
+    case NX_KEYTYPE_BRIGHTNESS_DOWN:
+        return 0x0070;
+    default:
+        return 0;
+    }
+}
+
 class MacCapture final : public Capture {
   public:
     ~MacCapture() override {
@@ -66,7 +101,8 @@ class MacCapture final : public Capture {
             CGEventMaskBit(kCGEventRightMouseDown) | CGEventMaskBit(kCGEventRightMouseUp) |
             CGEventMaskBit(kCGEventOtherMouseDown) | CGEventMaskBit(kCGEventOtherMouseUp) |
             CGEventMaskBit(kCGEventScrollWheel) | CGEventMaskBit(kCGEventKeyDown) |
-            CGEventMaskBit(kCGEventKeyUp) | CGEventMaskBit(kCGEventFlagsChanged);
+            CGEventMaskBit(kCGEventKeyUp) | CGEventMaskBit(kCGEventFlagsChanged) |
+            CGEventMaskBit(system_defined);
         tap_ = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
                                 mask, on_event, this);
         if (tap_ == nullptr) {
@@ -102,6 +138,7 @@ class MacCapture final : public Capture {
             // What is held now was pressed on the computer; its release goes there.
             pass_keys_ = held_keys_;
             pass_buttons_ = held_buttons_;
+            pass_media_ = held_media_;
             grabbed_ = true;
             // Movement no longer moves the cursor; the events still carry it.
             CGAssociateMouseAndMouseCursorPosition(false);
@@ -171,6 +208,8 @@ class MacCapture final : public Capture {
             CGEventTapEnable(tap_, true);
             return event;
         }
+        if (type == system_defined)
+            return media(event);
         // Only what the hardware produced counts. An event another program
         // posted goes on to the system untouched.
         if (CGEventGetIntegerValueField(event, kCGEventSourceStateID) !=
@@ -240,6 +279,37 @@ class MacCapture final : public Capture {
         return take ? nullptr : event;
     }
 
+    // A media key event; null when it was taken.
+    CGEventRef media(const CGEventRef event) {
+        int key = -1;
+        bool down = false;
+        @autoreleasepool {
+            NSEvent* ns = [NSEvent eventWithCGEvent:event];
+            if (ns == nil || ns.subtype != aux_control_buttons)
+                return event;
+            const NSInteger data = ns.data1;
+            key = static_cast<int>((data & 0xFFFF0000) >> 16);
+            // 0xA: pressed, 0xB: released.
+            down = ((data & 0xFF00) >> 8) == 0xA;
+        }
+        const uint16_t usage = media_usage(key);
+        if (usage == 0 || key < 0 || static_cast<size_t>(key) >= held_media_.size())
+            return grabbed_ ? nullptr : event;
+        const auto index = static_cast<size_t>(key);
+        // Pressed on the computer before the switch: its release goes there too.
+        if (!down && pass_media_[index]) {
+            pass_media_[index] = false;
+            held_media_[index] = false;
+            return event;
+        }
+        // A held media key repeats; only changes count.
+        if (held_media_[index] != down) {
+            held_media_[index] = down;
+            handler_->key({usage, true}, down, grabbed_);
+        }
+        return grabbed_ ? nullptr : event;
+    }
+
     CaptureHandler* handler_{};
     CFMachPortRef tap_{};
     CFRunLoopSourceRef tap_source_{};
@@ -250,6 +320,8 @@ class MacCapture final : public Capture {
     std::bitset<128> pass_keys_{};
     std::bitset<33> held_buttons_{};
     std::bitset<33> pass_buttons_{};
+    std::bitset<32> held_media_{};
+    std::bitset<32> pass_media_{};
     std::mutex mutex_;
     std::vector<std::function<void()>> tasks_;
 };

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.2 - 2026-12-06
 
 - **Breaking:** no screen edges any more. The input moves only by a device's shortcut or its button in the window. Gone with them: placement, screen size, calibration, motion and acceleration settings, touch, the `x11`, `portal` and `layer_shell` backends (and with them Wayland, XCB, D-Bus and libei), clone mode and most of the window.
 - One keyboard backend per system, chosen for games: `evdev` on Linux (the `input` group), Raw Input plus low-level hooks on Windows, an event tap on macOS. Shortcuts are seen whatever window has the focus.
@@ -9,6 +9,7 @@
 - `hid_share_daemon` supervises itself: the worker is started again if it ends other than through `quit`, with the reason in `daemon.log`.
 - Windows: the daemon asks for administrator rights when it starts, so games run as administrator are seen and blocked too. The window and `hid_share` stay unelevated; the control pipe is per user and open to them. **Start the daemon at login** is a Task Scheduler task with the highest rights (no prompt at logon, no time limit), created only when hid_share is under Program Files. The control pipe no longer stops serving after a failed `CreateNamedPipe`, and a client that never sends or reads is dropped after 2 seconds. As administrator the daemon does not run `adb` from the settings, calls `schtasks` by its full path, and refuses a settings folder that is a link.
 - Windows: the Japanese mode keys (半角/全角, カタカナ/ひらがな, 英数) are sent as a tap on each press. Their releases do not reliably pair with their presses, which could leave 半角/全角 held on the device (seen as a long press).
+- Volume, playback and brightness keys: on macOS they are captured at all now (they are system-defined events, read through NSEvent; before, they stayed on the Mac). On Windows they are recognised by their virtual key, so laptop Fn keys and keyboards whose driver sends them without a scan code (or injects them) reach the device. `hid_share.daemon` checks volume up end to end.
 - Keys of an older file that this version does not use are skipped and named instead of refusing the file.
 - New end-to-end test `hid_share.daemon` (simulated board and a stand-in keyboard backend).
 

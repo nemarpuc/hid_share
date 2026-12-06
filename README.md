@@ -9,7 +9,7 @@ Each device is reached one of two ways:
 
 Linux, Windows and macOS.
 
-> **Status:** tested with libmimusb's simulated board and a stand-in keyboard backend. Not yet run with a real board, phone or keyboard after the 0.9 rewrite; Windows and macOS are built in CI only. Details: [docs/USAGE.md](docs/USAGE.md#what-has-been-tested).
+> **Status:** tested with libmimusb's simulated board and a stand-in keyboard backend. Not yet run with a real board, phone or keyboard since 0.8.2; Windows and macOS are built in CI only. Details: [docs/USAGE.md](docs/USAGE.md#what-has-been-tested).
 
 ## Install
 

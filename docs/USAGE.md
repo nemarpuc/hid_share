@@ -56,6 +56,6 @@ The daemon's log is `daemon.log` in the settings folder, started over on every r
 
 - Unit tests: the files, shortcuts, and the edit that keeps a file's comments.
 - `hid_share.board`: a board against libmimusb's simulated board (the firmware core run on this PC): it attaches with the ids from its file, and mouse, keyboard and media reports arrive.
-- `hid_share.daemon`: the daemon end to end against the simulated board and a stand-in keyboard backend: a shortcut takes the input and gives it back, keys reach the board only while it has the input, the shortcut's own keys never do, a recorded shortcut is written to the file, the window's switch command works.
+- `hid_share.daemon`: the daemon end to end against the simulated board and a stand-in keyboard backend: a shortcut takes the input and gives it back, keys reach the board only while it has the input, the shortcut's own keys never do, a recorded shortcut is written to the file, the window's switch command works, and volume up reaches the board and is released.
 - The daemon on Linux without the `input` group: it keeps running, answers commands and names the fix. Killed with SIGSEGV or SIGABRT, it is started again within a second; `quit` and SIGTERM stop it for good; `autostart on|off` writes and removes the autostart entry.
 - **Not tested:** the `evdev`, `windows` and `macos` keyboard backends with a real keyboard; the administrator prompt, the elevated pipe and the logon task on real Windows (built in CI only); a real board, phone or target machine; any game.

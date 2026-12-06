@@ -32,6 +32,30 @@ unsigned linux_code(const unsigned scan, const bool extended, const unsigned vk)
     // Pause shares scan code 0x45 with Num Lock.
     if (vk == VK_PAUSE)
         return 119;
+    // Media keys go by their virtual key: laptop Fn keys and vendor keyboard
+    // drivers often send them with no scan code at all.
+    switch (vk) {
+    case VK_VOLUME_MUTE:
+        return 113;
+    case VK_VOLUME_DOWN:
+        return 114;
+    case VK_VOLUME_UP:
+        return 115;
+    case VK_BROWSER_BACK:
+        return 158;
+    case VK_MEDIA_NEXT_TRACK:
+        return 163;
+    case VK_MEDIA_PLAY_PAUSE:
+        return 164;
+    case VK_MEDIA_PREV_TRACK:
+        return 165;
+    case VK_MEDIA_STOP:
+        return 166;
+    case VK_BROWSER_HOME:
+        return 172;
+    default:
+        break;
+    }
     if (!extended) {
         switch (scan) {
         case 0x70:
@@ -226,6 +250,11 @@ class WindowsCapture final : public Capture {
     // dropped, one lost release would leave the key held on the device for good.
     // Each press is sent as a whole tap instead, and releases are ignored:
     // holding a mode key does nothing anyway.
+    static bool media_vk(const DWORD vk) noexcept {
+        return vk == VK_BROWSER_BACK || vk == VK_BROWSER_HOME ||
+               (vk >= VK_VOLUME_MUTE && vk <= VK_MEDIA_PLAY_PAUSE);
+    }
+
     static bool ime_toggle(const DWORD vk) noexcept { return vk >= 0xF0 && vk <= 0xF4; }
 
     void tap(const unsigned code, const bool grabbed) {
@@ -355,7 +384,11 @@ class WindowsCapture final : public Capture {
     }
 
     bool on_key(const WPARAM message, const KBDLLHOOKSTRUCT& info) {
-        if (!grabbed_ || (info.flags & LLKHF_INJECTED) != 0)
+        if (!grabbed_)
+            return false;
+        // What another program injected goes on to Windows, except media keys:
+        // those drivers inject them, and they belong to the device too.
+        if ((info.flags & LLKHF_INJECTED) != 0 && !media_vk(info.vkCode))
             return false;
         const bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
         const unsigned code =

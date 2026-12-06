@@ -88,6 +88,11 @@ class FakeCapture final : public Capture {
         post([this, usage, down] { handler_->key({usage, false}, down, grabbed.load()); });
     }
 
+    // A media key (Consumer page usage).
+    void media(const uint16_t usage, const bool down) {
+        post([this, usage, down] { handler_->key({usage, true}, down, grabbed.load()); });
+    }
+
     std::atomic<bool> grabbed{};
 
   private:
@@ -200,6 +205,25 @@ TEST_CASE("shortcuts move the input, and a learned one is saved") {
     // Switching by command, as the window's button does.
     CHECK(daemon.command("switch Board") == "ok");
     CHECK(capture.grabbed);
+
+    // Volume up reaches the board's media Node, and its release clears it; a
+    // repeated press while held sends nothing more.
+    fake_board_clear_transfers();
+    capture.media(0x00E9, true);
+    capture.media(0x00E9, true);
+    REQUIRE(fake_board_wait_transfer(0x83, &transfer, 2000) != 0);
+    bool volume = false;
+    for (size_t i = 0; i < transfer.length; ++i)
+        volume = volume || transfer.data[i] != 0;
+    CHECK(volume);
+    capture.media(0x00E9, false);
+    REQUIRE(fake_board_wait_transfer(0x83, &transfer, 2000) != 0);
+    bool released = true;
+    for (size_t i = 0; i < transfer.length; ++i)
+        released = released && transfer.data[i] == 0;
+    CHECK(released);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    CHECK(fake_board_wait_transfer(0x83, &transfer, 0) == 0);
     CHECK(daemon.command("pc") == "ok");
     CHECK_FALSE(capture.grabbed);
 

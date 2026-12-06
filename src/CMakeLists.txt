@@ -29,8 +29,11 @@ if(WIN32)
   target_link_libraries(hid_share_capture PRIVATE user32)
 elseif(APPLE)
   target_sources(hid_share_capture PRIVATE capture/macos.cpp)
+  # Objective-C++ for NSEvent, which reads the media keys' events.
+  set_source_files_properties(capture/macos.cpp PROPERTIES COMPILE_OPTIONS "-xobjective-c++")
   target_link_libraries(hid_share_capture PRIVATE "-framework ApplicationServices"
-                                                     "-framework CoreFoundation")
+                                                     "-framework CoreFoundation"
+                                                     "-framework AppKit")
 else()
   # evdev needs only the kernel headers.
   target_sources(hid_share_capture PRIVATE capture/evdev.cpp)
