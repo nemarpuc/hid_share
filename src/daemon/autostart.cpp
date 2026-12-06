@@ -69,10 +69,17 @@ std::wstring final_path(const std::wstring& path) {
 // can replace it would otherwise get those rights. Program Files is such a
 // place by default. Its location is taken from the system (the known folder,
 // set machine-wide), never from the environment, which the caller controls.
-bool in_program_files(const std::wstring& program) {
-    const std::wstring path = final_path(program);
-    if (path.empty())
-        return false;
+//
+// Returns the program's resolved path (a plain drive path) when it is there,
+// else empty. The task names this path, the one that was checked, so no link
+// on the way can be pointed elsewhere later.
+std::wstring in_program_files(const std::wstring& program) {
+    std::wstring path = final_path(program);
+    // GetFinalPathNameByHandleW gives \\?\C:\...; a network path (\\?\UNC\...) is refused.
+    const std::wstring local = L"\\\\?\\";
+    if (path.compare(0, local.size(), local) != 0 || path.compare(local.size(), 4, L"UNC\\") == 0)
+        return {};
+    path.erase(0, local.size());
     for (const KNOWNFOLDERID& id :
          {FOLDERID_ProgramFilesX64, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86}) {
         PWSTR found = nullptr;
@@ -82,6 +89,9 @@ bool in_program_files(const std::wstring& program) {
         }
         std::wstring prefix = final_path(found);
         CoTaskMemFree(found);
+        if (prefix.compare(0, local.size(), local) != 0)
+            continue;
+        prefix.erase(0, local.size());
         if (prefix.empty())
             continue;
         if (prefix.back() != L'\\')
@@ -89,9 +99,9 @@ bool in_program_files(const std::wstring& program) {
         if (path.size() > prefix.size() &&
             CompareStringOrdinal(path.c_str(), static_cast<int>(prefix.size()), prefix.c_str(),
                                  static_cast<int>(prefix.size()), TRUE) == CSTR_EQUAL)
-            return true;
+            return path;
     }
-    return false;
+    return {};
 }
 
 std::wstring xml_escape(const std::wstring& text) {
@@ -190,11 +200,12 @@ std::string set_autostart(const bool on) {
         const DWORD length = GetModuleFileNameW(nullptr, buffer, MAX_PATH);
         if (length == 0 || length >= MAX_PATH)
             return "this program's own path is unknown";
-        if (!in_program_files(std::wstring(buffer, length)))
+        const std::wstring checked = in_program_files(std::wstring(buffer, length));
+        if (checked.empty())
             return "to start at login with administrator rights, hid_share has to be in "
                    "Program Files (for example C:\\Program Files\\hid_share), where only "
                    "administrators can change it";
-        const std::wstring xml = task_xml(std::wstring(buffer, length), widen(user_sid()));
+        const std::wstring xml = task_xml(checked, widen(user_sid()));
         // schtasks reads the task from a file in UTF-16 with a byte order mark.
         // The file is new (never one that was there, nor a link), and stays open
         // without write or delete sharing while schtasks reads it, so nothing
