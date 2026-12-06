@@ -220,6 +220,22 @@ class WindowsCapture final : public Capture {
         mouse_hook_ = keyboard_hook_ = nullptr;
     }
 
+    // The Japanese layout's mode keys: 半角/全角 (VK_OEM_AUTO, VK_OEM_ENLW, which
+    // alternate), カタカナ/ひらがな (VK_OEM_COPY) and 英数 (VK_OEM_ATTN). Their
+    // releases do not reliably come as pairs to their presses; with repeats
+    // dropped, one lost release would leave the key held on the device for good.
+    // Each press is sent as a whole tap instead, and releases are ignored:
+    // holding a mode key does nothing anyway.
+    static bool ime_toggle(const DWORD vk) noexcept { return vk >= 0xF0 && vk <= 0xF4; }
+
+    void tap(const unsigned code, const bool grabbed) {
+        if (code == 0 || code >= held_keys_.size())
+            return;
+        held_keys_[code] = false;
+        on_key_code(code, true, grabbed);
+        on_key_code(code, false, grabbed);
+    }
+
     // A key seen by Raw Input or a hook. Repeats are dropped: only changes count.
     void on_key_code(const unsigned code, const bool down, const bool grabbed) {
         if (code == 0 || code >= held_keys_.size() || held_keys_[code] == down)
@@ -255,6 +271,12 @@ class WindowsCapture final : public Capture {
             const RAWKEYBOARD& key = input.data.keyboard;
             const bool down = (key.Flags & RI_KEY_BREAK) == 0;
             const unsigned code = linux_code(key.MakeCode, (key.Flags & RI_KEY_E0) != 0, key.VKey);
+            if (ime_toggle(key.VKey)) {
+                // While grabbed the hook has reported it already.
+                if (down && !grabbed_)
+                    tap(code, false);
+                return;
+            }
             if (grabbed_ && code != 0 && code < held_keys_.size() && held_keys_[code] != down)
                 static_cast<void>(hook());
             on_key_code(code, down, false);
@@ -338,6 +360,11 @@ class WindowsCapture final : public Capture {
         const bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
         const unsigned code =
             linux_code(info.scanCode, (info.flags & LLKHF_EXTENDED) != 0, info.vkCode);
+        if (ime_toggle(info.vkCode)) {
+            if (down)
+                tap(code, true);
+            return true;
+        }
         if (!down && code < pass_keys_.size() && pass_keys_[code]) {
             pass_keys_[code] = false;
             held_keys_[code] = false;
