@@ -6,7 +6,6 @@
 
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <system_error>
 
 #ifdef _WIN32
@@ -20,6 +19,16 @@ namespace fs = std::filesystem;
 
 #ifdef _WIN32
 constexpr const char* task_name = "hid_share_daemon";
+
+// schtasks by its full path: the daemon runs elevated, and a bare name would be
+// looked for in folders the user can write to.
+std::string schtasks() {
+    char folder[MAX_PATH];
+    const UINT length = GetSystemDirectoryA(folder, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH)
+        return "schtasks.exe";
+    return std::string(folder, length) + "\\schtasks.exe";
+}
 
 std::wstring widen(const std::string& text) {
     if (text.empty())
@@ -104,7 +113,7 @@ fs::path entry() {
 
 bool autostart_enabled() {
 #ifdef _WIN32
-    const RunResult result = run_process({"schtasks", "/Query", "/TN", task_name}, 10000);
+    const RunResult result = run_process({schtasks(), "/Query", "/TN", task_name}, 10000);
     return result.started && !result.timed_out && result.exit_code == 0;
 #else
     std::error_code error;
@@ -121,7 +130,7 @@ std::string set_autostart(const bool on) {
     if (!on) {
         if (!autostart_enabled())
             return {};
-        result = run_process({"schtasks", "/Delete", "/TN", task_name, "/F"}, 10000);
+        result = run_process({schtasks(), "/Delete", "/TN", task_name, "/F"}, 10000);
     } else {
         wchar_t buffer[MAX_PATH];
         const DWORD length = GetModuleFileNameW(nullptr, buffer, MAX_PATH);
@@ -129,20 +138,28 @@ std::string set_autostart(const bool on) {
             return "this program's own path is unknown";
         const std::wstring xml = task_xml(std::wstring(buffer, length), widen(user_sid()));
         // schtasks reads the task from a file in UTF-16 with a byte order mark.
-        const fs::path file = fs::path(settings_dir()) / "autostart_task.xml";
-        {
-            std::ofstream out(file, std::ios::binary | std::ios::trunc);
-            const wchar_t bom = 0xFEFF;
-            out.write(reinterpret_cast<const char*>(&bom), sizeof bom);
-            out.write(reinterpret_cast<const char*>(xml.data()),
-                      static_cast<std::streamsize>(xml.size() * sizeof(wchar_t)));
-            if (!out)
-                return file.string() + " could not be written";
+        // The file is new (never one that was there, nor a link), and stays open
+        // without write or delete sharing while schtasks reads it, so nothing
+        // else can change it in between.
+        const fs::path file =
+            fs::path(settings_dir()) / ("autostart_task_" + std::to_string(GetCurrentProcessId()) +
+                                        "_" + std::to_string(GetTickCount64()) + ".xml");
+        const HANDLE handle = CreateFileW(file.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                          CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+        if (handle == INVALID_HANDLE_VALUE)
+            return file.string() + " could not be created";
+        std::wstring bytes = L"\xFEFF" + xml;
+        DWORD wrote = 0;
+        const DWORD size = static_cast<DWORD>(bytes.size() * sizeof(wchar_t));
+        if (!WriteFile(handle, bytes.data(), size, &wrote, nullptr) || wrote != size) {
+            CloseHandle(handle);
+            DeleteFileW(file.c_str());
+            return file.string() + " could not be written";
         }
-        result = run_process({"schtasks", "/Create", "/TN", task_name, "/XML", file.string(), "/F"},
+        result = run_process({schtasks(), "/Create", "/TN", task_name, "/XML", file.string(), "/F"},
                              10000);
-        std::error_code ignored;
-        fs::remove(file, ignored);
+        CloseHandle(handle);
+        DeleteFileW(file.c_str());
     }
     if (!result.started)
         return "schtasks could not be started";

@@ -67,7 +67,22 @@ BOOL WINAPI console_handler(DWORD) {
 }
 #endif
 
+// An elevated daemon writes nothing through a settings folder that has become
+// a link (docs/PLATFORMS.md). Says so, where it can be seen, and is true then.
+bool refuse_unsafe_settings() {
+    const std::string reason = hids::unsafe_settings_reason();
+    if (reason.empty())
+        return false;
+    std::fprintf(stderr, "hid_share: %s\n", reason.c_str());
+#ifdef _WIN32
+    MessageBoxA(nullptr, reason.c_str(), "hid_share_daemon", MB_OK | MB_ICONERROR);
+#endif
+    return true;
+}
+
 int run_worker() {
+    if (refuse_unsafe_settings())
+        return 3;
 #ifndef _WIN32
     // Signals are taken by one thread below; every other thread, including
     // the ones libraries start, inherits the mask and never sees them.
@@ -146,8 +161,8 @@ int supervise() {
             supervisor_log("the worker could not be started");
             return 1;
         }
-        if (code == 0)
-            return 0;
+        if (code == 0 || code == 3)
+            return static_cast<int>(code);
         char text[64];
         std::snprintf(text, sizeof text, "the daemon ended (code 0x%08lX); starting it again",
                       static_cast<unsigned long>(code));
@@ -201,6 +216,9 @@ int supervise(const sigset_t& signals) {
         g_child.store(0);
         if (g_stopping.load() || (WIFEXITED(status) && WEXITSTATUS(status) == 0))
             return 0;
+        // The worker refused to run (unsafe settings): starting it again would not help.
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 3)
+            return 3;
         if (WIFEXITED(status) && WEXITSTATUS(status) == 127) {
             supervisor_log("the worker could not be run: " + program);
             return 1;
@@ -239,6 +257,8 @@ int main(const int argc, char** argv) {
         std::fputs("hid_share: the daemon is already running\n", stderr);
         return 0;
     }
+    if (refuse_unsafe_settings())
+        return 3;
     // Each start begins the log afresh; restarts after a crash add to it.
     {
         std::ofstream fresh(log_path(), std::ios::trunc);

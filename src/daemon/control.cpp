@@ -103,8 +103,9 @@ bool finish(const HANDLE pipe, OVERLAPPED& call, DWORD& done, const HANDLE stop)
 
 // The daemon may run as administrator (docs/PLATFORMS.md) while the window and
 // the command-line client do not. The pipe is open to this user (and SYSTEM and
-// the administrators), and its Low mandatory label lets a client of lower
-// integrity than the daemon write to it; no other user may open it.
+// the administrators), and its Medium mandatory label lets the user's normal
+// programs write to it while a sandboxed (Low) process may not; no other user
+// may open it.
 class PipeSecurity {
   public:
     PipeSecurity() {
@@ -121,12 +122,13 @@ class PipeSecurity {
             return;
         const PSID user = reinterpret_cast<TOKEN_USER*>(user_.data())->User.Sid;
         if (!well_known(WinLocalSystemSid, system_) ||
-            !well_known(WinBuiltinAdministratorsSid, admins_) || !well_known(WinLowLabelSid, low_))
+            !well_known(WinBuiltinAdministratorsSid, admins_) ||
+            !well_known(WinMediumLabelSid, label_))
             return;
         const PSID allowed[] = {user, system_.data(), admins_.data()};
-        DWORD dacl_size = sizeof(ACL);
+        DWORD dacl_size = static_cast<DWORD>(sizeof(ACL));
         for (const PSID sid : allowed)
-            dacl_size += sizeof(ACCESS_ALLOWED_ACE) + GetLengthSid(sid);
+            dacl_size += static_cast<DWORD>(sizeof(ACCESS_ALLOWED_ACE)) + GetLengthSid(sid);
         dacl_.resize(dacl_size);
         auto* dacl = reinterpret_cast<ACL*>(dacl_.data());
         if (!InitializeAcl(dacl, dacl_size, ACL_REVISION))
@@ -136,12 +138,13 @@ class PipeSecurity {
                 return;
         }
         const DWORD sacl_size =
-            sizeof(ACL) + sizeof(SYSTEM_MANDATORY_LABEL_ACE) + GetLengthSid(low_.data());
+            static_cast<DWORD>(sizeof(ACL) + sizeof(SYSTEM_MANDATORY_LABEL_ACE)) +
+            GetLengthSid(label_.data());
         sacl_.resize(sacl_size);
         auto* sacl = reinterpret_cast<ACL*>(sacl_.data());
         if (!InitializeAcl(sacl, sacl_size, ACL_REVISION) ||
             !AddMandatoryAce(sacl, ACL_REVISION, 0, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
-                             low_.data()))
+                             label_.data()))
             return;
         if (!InitializeSecurityDescriptor(&descriptor_, SECURITY_DESCRIPTOR_REVISION) ||
             !SetSecurityDescriptorDacl(&descriptor_, TRUE, dacl, FALSE) ||
@@ -168,13 +171,12 @@ class PipeSecurity {
     std::vector<BYTE> user_;
     std::vector<BYTE> system_;
     std::vector<BYTE> admins_;
-    std::vector<BYTE> low_;
+    std::vector<BYTE> label_;
     std::vector<BYTE> dacl_;
     std::vector<BYTE> sacl_;
     SECURITY_DESCRIPTOR descriptor_{};
     SECURITY_ATTRIBUTES attributes_{};
     bool ready_{};
-};
 };
 
 } // namespace

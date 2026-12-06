@@ -37,6 +37,15 @@ constexpr auto adb_release_wait = std::chrono::milliseconds(800);
 constexpr int proxy_retries = 5;
 constexpr auto proxy_retry_step = std::chrono::milliseconds(200);
 
+// Stops the adb server so a proxy can take a phone. An elevated daemon does not
+// run the adb that the user's own files name: anything the user can write
+// would then run as administrator. The user stops the server instead.
+bool adb_kill_server(const Config& config) {
+    if (running_elevated())
+        return false;
+    return Adb(config.adb_path).kill_server();
+}
+
 std::string log_file() { return (std::filesystem::path(settings_dir()) / "daemon.log").string(); }
 
 // The log is written on a thread of its own: a slow disk never holds up input.
@@ -276,7 +285,7 @@ int Daemon::run(std::unique_ptr<Capture> given) {
     // adb claims a phone only when it first appears, so its server starts over
     // to see the phones this process served.
     if (any_proxy && config_.adb_kill_server)
-        Adb(config_.adb_path).kill_server();
+        adb_kill_server(config_);
     log_line("hid_share daemon stopped");
     log_writer.store(nullptr);
     return 0;
@@ -467,7 +476,7 @@ void Daemon::device_loop() {
                         [](const DeviceConfig& d) { return d.enabled && d.adb_proxy; }) &&
             std::any_of(missing.begin(), missing.end(),
                         [](const Missing& m) { return m.config.adb_proxy; }) &&
-            Adb(config.adb_path).kill_server())
+            adb_kill_server(config))
             std::this_thread::sleep_for(adb_release_wait);
 
         ScanRequest request;
@@ -560,7 +569,7 @@ Daemon::Opened Daemon::open_device(const size_t index, const size_t scan_index,
     int code = hub_.start_proxy(opened.link, port, held, absent);
     if (code != 0 && held && config.adb_kill_server) {
         // The adb server took the interface when the phone appeared.
-        Adb(config.adb_path).kill_server();
+        adb_kill_server(config);
         for (int attempt = 0; attempt < proxy_retries && code != 0 && held; ++attempt) {
             std::this_thread::sleep_for(proxy_retry_step);
             code = hub_.start_proxy(opened.link, port, held, absent);
@@ -572,7 +581,10 @@ Daemon::Opened Daemon::open_device(const size_t index, const size_t scan_index,
     else if (code == AOAHID_ADB_PROXY_ERR_BIND)
         opened.note = "ADB: port " + port_text + " is already in use";
     else if (code == AOAHID_ADB_PROXY_ERR_INTERFACE && held)
-        opened.note = "ADB: another program holds the phone's ADB interface";
+        opened.note = running_elevated()
+                          ? "ADB: the adb server holds the phone; run adb kill-server, then "
+                            "rescan"
+                          : "ADB: another program holds the phone's ADB interface";
     else if (code == AOAHID_ADB_PROXY_ERR_INTERFACE && absent)
         opened.note = "ADB: turn USB debugging on";
     else

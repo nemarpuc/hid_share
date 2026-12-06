@@ -143,6 +143,39 @@ std::string user_sid() {
 }
 #endif
 
+bool running_elevated() {
+#if defined(_WIN32)
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+        return false;
+    TOKEN_ELEVATION elevation{};
+    DWORD size = 0;
+    const bool elevated =
+        GetTokenInformation(token, TokenElevation, &elevation, sizeof elevation, &size) &&
+        elevation.TokenIsElevated != 0;
+    CloseHandle(token);
+    return elevated;
+#else
+    return false;
+#endif
+}
+
+std::string unsafe_settings_reason() {
+#if defined(_WIN32)
+    if (!running_elevated())
+        return {};
+    const fs::path folder(settings_dir());
+    for (const fs::path& each : {folder, folder / "device"}) {
+        const DWORD attributes = GetFileAttributesW(each.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES &&
+            (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+            return each.string() + " is a link to another folder; as administrator the daemon "
+                                   "does not write through it. Make it a plain folder.";
+    }
+#endif
+    return {};
+}
+
 std::string settings_dir() {
     // Worked out once: the daemon asks for the log's place on every line.
     static const std::string directory = find_settings_directory().string();

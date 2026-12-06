@@ -24,6 +24,13 @@ namespace hids {
 // The user's SID as text (S-1-5-21-...); the same for an elevated process.
 [[nodiscard]] std::string user_sid();
 #endif
+// True when this process runs with administrator rights it was elevated to
+// (Windows); always false elsewhere.
+[[nodiscard]] bool running_elevated();
+// Why the settings folder must not be written by an elevated process, or empty:
+// a folder the user can write may have been turned into a link to a system
+// folder (a junction), and the daemon would then write there.
+[[nodiscard]] std::string unsafe_settings_reason();
 
 [[nodiscard]] bool read_file(const std::string& path, std::string& out);
 // Writes through a temporary file so a crash never leaves half a file.
