@@ -51,6 +51,10 @@ add_library(hid_share_daemon_lib STATIC daemon/daemon.cpp daemon/usb_watch.cpp
 target_link_libraries(hid_share_daemon_lib PUBLIC hid_share_control hid_share_capture
                                                      hid_share_output)
 hid_share_warnings(hid_share_daemon_lib)
+if(WIN32)
+  # SHGetKnownFolderPath and CoTaskMemFree (the Program Files check of autostart.cpp).
+  target_link_libraries(hid_share_daemon_lib PRIVATE shell32 ole32)
+endif()
 
 # aoahid_adb_proxy v0.1.0 (MIT), vendored unmodified from
 # github.com/nemarpuc/aoahid_adb_proxy at bff5aaa. It needs libaoahid 0.2. It is built

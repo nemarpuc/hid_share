@@ -10,6 +10,9 @@
 
 #ifdef _WIN32
 #include <windows.h>
+// After windows.h, which they need.
+#include <knownfolders.h>
+#include <shlobj.h>
 #endif
 
 namespace hids {
@@ -44,18 +47,43 @@ std::wstring widen(const std::string& text) {
 // the program must sit where only administrators can change it: anything that
 // can replace it would otherwise get those rights. Program Files is such a
 // place by default.
+// A path with every link and short name resolved, as the file system has it;
+// empty when it cannot be opened.
+std::wstring final_path(const std::wstring& path) {
+    const HANDLE handle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE)
+        return {};
+    wchar_t buffer[MAX_PATH * 2];
+    const DWORD length =
+        GetFinalPathNameByHandleW(handle, buffer, MAX_PATH * 2, FILE_NAME_NORMALIZED);
+    CloseHandle(handle);
+    if (length == 0 || length >= MAX_PATH * 2)
+        return {};
+    return std::wstring(buffer, length);
+}
+
+// The logon task runs the program with administrator rights and no prompt, so
+// the program must sit where only administrators can change it: anything that
+// can replace it would otherwise get those rights. Program Files is such a
+// place by default. Its location is taken from the system (the known folder,
+// set machine-wide), never from the environment, which the caller controls.
 bool in_program_files(const std::wstring& program) {
-    wchar_t full[MAX_PATH];
-    const DWORD length = GetFullPathNameW(program.c_str(), MAX_PATH, full, nullptr);
-    if (length == 0 || length >= MAX_PATH)
+    const std::wstring path = final_path(program);
+    if (path.empty())
         return false;
-    const std::wstring path(full, length);
-    for (const wchar_t* name : {L"ProgramW6432", L"ProgramFiles", L"ProgramFiles(x86)"}) {
-        wchar_t root[MAX_PATH];
-        const DWORD size = GetEnvironmentVariableW(name, root, MAX_PATH);
-        if (size == 0 || size >= MAX_PATH)
+    for (const KNOWNFOLDERID& id :
+         {FOLDERID_ProgramFilesX64, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86}) {
+        PWSTR found = nullptr;
+        if (SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, nullptr, &found) != S_OK) {
+            CoTaskMemFree(found);
             continue;
-        std::wstring prefix(root, size);
+        }
+        std::wstring prefix = final_path(found);
+        CoTaskMemFree(found);
+        if (prefix.empty())
+            continue;
         if (prefix.back() != L'\\')
             prefix += L'\\';
         if (path.size() > prefix.size() &&
