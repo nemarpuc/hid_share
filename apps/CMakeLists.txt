@@ -13,7 +13,7 @@ if(WIN32)
   endif()
 endif()
 
-add_executable(hid_share hid_share/main.cpp hid_share/calibrate.cpp)
+add_executable(hid_share hid_share/main.cpp)
 target_link_libraries(hid_share PRIVATE hid_share_control)
 target_compile_definitions(hid_share PRIVATE HID_SHARE_VERSION="${PROJECT_VERSION}")
 hid_share_warnings(hid_share)

@@ -7,6 +7,8 @@
 
 #include <cstdio>
 #include <cstring>
+#include <string>
+#include <thread>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -17,9 +19,9 @@
 
 namespace {
 
+#ifdef _WIN32
 hids::Daemon* running = nullptr;
 
-#ifdef _WIN32
 BOOL WINAPI console_handler(DWORD) {
     if (running != nullptr)
         running->quit();
@@ -53,11 +55,20 @@ int main(const int argc, char** argv) {
 #endif
 
     hids::Daemon daemon;
+#ifdef _WIN32
     running = &daemon;
+#endif
     hids::ControlServer control;
     const std::string error =
         control.start([&daemon](const std::string& line) { return daemon.command(line); });
     if (!error.empty()) {
+        // One daemon per user. A second start (the window, a login entry) is no
+        // failure, so a service manager does not keep starting it again.
+        std::string answer;
+        if (hids::control_request("status", answer)) {
+            std::fputs("hid_share: the daemon is already running\n", stderr);
+            return 0;
+        }
         std::fprintf(stderr, "hid_share: %s\n", error.c_str());
         return 1;
     }
@@ -74,6 +85,8 @@ int main(const int argc, char** argv) {
 
     const int code = daemon.run();
     control.stop();
+#ifdef _WIN32
     running = nullptr;
+#endif
     return code;
 }

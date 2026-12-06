@@ -1,23 +1,22 @@
 // SPDX-License-Identifier: MIT
 //
-// The macOS backend: one event tap watches the screen edge and, while the
-// input is on the phone, drops every event and reads the movement from the
-// events' own deltas, with the cursor detached and hidden. The tap needs the
-// Accessibility permission. See docs/PLATFORMS.md.
+// The macOS backend: one event tap sees every key, whatever app has the focus.
+// While a device has the input it drops every event and reads the movement from
+// the events' own deltas, with the cursor detached and hidden. The tap needs the
+// Accessibility permission. Secure Input (a password field) hides keys from
+// every tap, this one included.
 #include "capture.hpp"
 
 #include <ApplicationServices/ApplicationServices.h>
 
-#include <algorithm>
 #include <bitset>
-#include <cmath>
 #include <mutex>
+#include <vector>
 
 namespace hids {
 namespace {
 
 // A macOS virtual key code to its Keyboard-page usage; 0 where there is none.
-// The codes name key positions, as HID usages do.
 constexpr uint8_t usages[128] = {
     0x04, 0x16, 0x07, 0x09, 0x0B, 0x0A, 0x1D, 0x1B, // A S D F H G Z X
     0x06, 0x19, 0x64, 0x05, 0x14, 0x1A, 0x08, 0x15, // C V ISO B Q W E R
@@ -37,11 +36,15 @@ constexpr uint8_t usages[128] = {
     0x3B, 0x4E, 0x3A, 0x50, 0x4F, 0x51, 0x52, 0x00, // F2 PgDn F1 Left Right Down Up -
 };
 
+constexpr const char* denied_text =
+    "no permission to watch the keyboard: turn hid_share_daemon on under System Settings > "
+    "Privacy & Security > Accessibility (and Input Monitoring, where it is listed)";
+
 class MacCapture final : public Capture {
   public:
     ~MacCapture() override {
         if (grabbed_)
-            end_grab();
+            release();
         if (tap_ != nullptr) {
             CGEventTapEnable(tap_, false);
             CFRelease(tap_);
@@ -53,9 +56,8 @@ class MacCapture final : public Capture {
     }
 
     const char* name() const noexcept override { return "macos"; }
-    bool sees_local_keys() const noexcept override { return true; }
 
-    std::string start(CaptureHandler& handler, const CaptureEnv&) override {
+    std::string start(CaptureHandler& handler) override {
         handler_ = &handler;
         const CGEventMask mask =
             CGEventMaskBit(kCGEventMouseMoved) | CGEventMaskBit(kCGEventLeftMouseDragged) |
@@ -67,9 +69,22 @@ class MacCapture final : public Capture {
             CGEventMaskBit(kCGEventKeyUp) | CGEventMaskBit(kCGEventFlagsChanged);
         tap_ = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
                                 mask, on_event, this);
-        if (tap_ == nullptr)
-            return "the event tap could not be created; allow this program under System "
-                   "Settings > Privacy & Security > Accessibility";
+        if (tap_ == nullptr) {
+            // Shows the system's own dialog that leads to the setting, once per
+            // run: start() is tried again every few seconds until it is given.
+            static bool asked = false;
+            if (asked)
+                return denied_text;
+            asked = true;
+            const void* keys[] = {kAXTrustedCheckOptionPrompt};
+            const void* values[] = {kCFBooleanTrue};
+            CFDictionaryRef options = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 1,
+                                                         &kCFTypeDictionaryKeyCallBacks,
+                                                         &kCFTypeDictionaryValueCallBacks);
+            static_cast<void>(AXIsProcessTrustedWithOptions(options));
+            CFRelease(options);
+            return denied_text;
+        }
         loop_ = CFRunLoopGetCurrent();
         tap_source_ = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap_, 0);
         CFRunLoopAddSource(loop_, tap_source_, kCFRunLoopCommonModes);
@@ -79,41 +94,14 @@ class MacCapture final : public Capture {
         context.perform = on_tasks;
         task_source_ = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &context);
         CFRunLoopAddSource(loop_, task_source_, kCFRunLoopCommonModes);
-        CGDisplayRegisterReconfigurationCallback(on_display_change, this);
-        return {};
-    }
-
-    std::vector<Monitor> monitors() override {
-        std::vector<Monitor> result;
-        CGDirectDisplayID ids[16];
-        uint32_t count = 0;
-        if (CGGetActiveDisplayList(16, ids, &count) != kCGErrorSuccess)
-            return result;
-        zones_.clear();
-        for (uint32_t index = 0; index < count; ++index) {
-            const CGRect bounds = CGDisplayBounds(ids[index]);
-            const CGSize size = CGDisplayScreenSize(ids[index]);
-            Monitor monitor;
-            monitor.name = "display-" + std::to_string(ids[index]);
-            monitor.rect = {static_cast<int>(std::lround(bounds.origin.x)),
-                            static_cast<int>(std::lround(bounds.origin.y)),
-                            static_cast<int>(std::lround(bounds.size.width)),
-                            static_cast<int>(std::lround(bounds.size.height))};
-            monitor.width_mm = size.width;
-            monitor.height_mm = size.height;
-            zones_.push_back(monitor.rect);
-            result.push_back(std::move(monitor));
-        }
-        return result;
-    }
-
-    std::string set_barriers(const std::vector<Barrier>& barriers) override {
-        barriers_ = barriers;
         return {};
     }
 
     bool grab() override {
         if (!grabbed_) {
+            // What is held now was pressed on the computer; its release goes there.
+            pass_keys_ = held_keys_;
+            pass_buttons_ = held_buttons_;
             grabbed_ = true;
             // Movement no longer moves the cursor; the events still carry it.
             CGAssociateMouseAndMouseCursorPosition(false);
@@ -122,11 +110,12 @@ class MacCapture final : public Capture {
         return true;
     }
 
-    void release(const int x, const int y) override {
+    void release() override {
         if (!grabbed_)
             return;
-        CGWarpMouseCursorPosition(CGPointMake(x, y));
-        end_grab();
+        grabbed_ = false;
+        CGAssociateMouseAndMouseCursorPosition(true);
+        CGDisplayShowCursor(kCGDirectMainDisplay);
     }
 
     void run() override { CFRunLoopRun(); }
@@ -145,12 +134,6 @@ class MacCapture final : public Capture {
     }
 
   private:
-    void end_grab() {
-        grabbed_ = false;
-        CGAssociateMouseAndMouseCursorPosition(true);
-        CGDisplayShowCursor(kCGDirectMainDisplay);
-    }
-
     static void on_tasks(void* info) {
         auto* self = static_cast<MacCapture*>(info);
         std::vector<std::function<void()>> tasks;
@@ -162,70 +145,65 @@ class MacCapture final : public Capture {
             task();
     }
 
-    static void on_display_change(CGDirectDisplayID, const CGDisplayChangeSummaryFlags flags,
-                                  void* info) {
-        // Called before and after a change; only the second one has the
-        // new layout.
-        if ((flags & kCGDisplayBeginConfigurationFlag) == 0)
-            static_cast<MacCapture*>(info)->handler_->monitors_changed();
-    }
-
     static CGEventRef on_event(CGEventTapProxy, const CGEventType type, const CGEventRef event,
                                void* info) {
         return static_cast<MacCapture*>(info)->handle(type, event);
     }
 
+    // A button press or release. False: let it through to the computer.
+    bool press(const unsigned button, const bool down) {
+        if (button >= held_buttons_.size())
+            return grabbed_;
+        if (!down && pass_buttons_[button]) {
+            pass_buttons_[button] = false;
+            held_buttons_[button] = false;
+            return false;
+        }
+        held_buttons_[button] = down;
+        handler_->button(button, down, grabbed_);
+        return grabbed_;
+    }
+
     // Returning null drops the event.
     CGEventRef handle(const CGEventType type, const CGEventRef event) {
         if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
-            // The system switches a slow tap off; it has to be switched back.
+            // The system switches a slow tap off; it is switched straight back on.
             CGEventTapEnable(tap_, true);
             return event;
         }
-        // Only what the hardware produced is sent to the phone. An event
-        // another program posted goes on to the system untouched.
-        // This is a filter against accidents and ordinary automation, not a
-        // security boundary: a program allowed to post input to the session
-        // can dress its events up as hardware ones (docs/PLATFORMS.md).
+        // Only what the hardware produced counts. An event another program
+        // posted goes on to the system untouched.
         if (CGEventGetIntegerValueField(event, kCGEventSourceStateID) !=
-                kCGEventSourceStateHIDSystemState ||
-            CGEventGetIntegerValueField(event, kCGEventSourceUnixProcessID) != 0)
+            kCGEventSourceStateHIDSystemState)
             return event;
-        const bool was_grabbed = grabbed_;
+        bool take = grabbed_;
         switch (type) {
         case kCGEventMouseMoved:
         case kCGEventLeftMouseDragged:
         case kCGEventRightMouseDragged:
-        case kCGEventOtherMouseDragged: {
-            const double dx = CGEventGetDoubleValueField(event, kCGMouseEventDeltaX);
-            const double dy = CGEventGetDoubleValueField(event, kCGMouseEventDeltaY);
+        case kCGEventOtherMouseDragged:
             if (grabbed_) {
+                const double dx = CGEventGetDoubleValueField(event, kCGMouseEventDeltaX);
+                const double dy = CGEventGetDoubleValueField(event, kCGMouseEventDeltaY);
                 if (dx != 0.0 || dy != 0.0)
                     handler_->motion(dx, dy);
-            } else if (check_edge(CGEventGetLocation(event), dx, dy, type != kCGEventMouseMoved)) {
-                return nullptr;
             }
             break;
-        }
         case kCGEventLeftMouseDown:
         case kCGEventLeftMouseUp:
-            if (grabbed_)
-                handler_->button(1, type == kCGEventLeftMouseDown);
+            take = press(1, type == kCGEventLeftMouseDown);
             break;
         case kCGEventRightMouseDown:
         case kCGEventRightMouseUp:
-            if (grabbed_)
-                handler_->button(2, type == kCGEventRightMouseDown);
+            take = press(2, type == kCGEventRightMouseDown);
             break;
         case kCGEventOtherMouseDown:
-        case kCGEventOtherMouseUp:
-            if (grabbed_) {
-                // Button 2 is the middle one; the rest follow in order.
-                const int64_t number =
-                    CGEventGetIntegerValueField(event, kCGMouseEventButtonNumber);
-                handler_->button(static_cast<unsigned>(number + 1), type == kCGEventOtherMouseDown);
-            }
+        case kCGEventOtherMouseUp: {
+            // Button number 2 is the middle one; the rest follow in order.
+            const int64_t number = CGEventGetIntegerValueField(event, kCGMouseEventButtonNumber);
+            take = press(static_cast<unsigned>(number + 1), type == kCGEventOtherMouseDown);
             break;
+        }
         case kCGEventScrollWheel:
             if (grabbed_) {
                 // In lines; up and left are positive.
@@ -239,69 +217,27 @@ class MacCapture final : public Capture {
             const int64_t code = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
             if (code < 0 || code >= 128 || usages[code] == 0)
                 break;
-            bool down = type == kCGEventKeyDown;
-            if (type == kCGEventFlagsChanged) {
-                // A modifier reports only that it changed; each change of a
-                // key is a press, then a release.
-                down = !modifiers_[static_cast<size_t>(code)];
-                modifiers_[static_cast<size_t>(code)] = down;
+            const auto index = static_cast<size_t>(code);
+            // A modifier reports only that it changed.
+            const bool down =
+                type == kCGEventFlagsChanged ? !held_keys_[index] : type == kCGEventKeyDown;
+            if (!down && pass_keys_[index]) {
+                pass_keys_[index] = false;
+                held_keys_[index] = false;
+                take = false;
+                break;
             }
-            handler_->key({usages[code], false}, down, was_grabbed);
+            // A held key repeats; only changes count.
+            if (held_keys_[index] == down)
+                break;
+            held_keys_[index] = down;
+            handler_->key({usages[code], false}, down, grabbed_);
             break;
         }
         default:
             break;
         }
-        return was_grabbed ? nullptr : event;
-    }
-
-    // True when the cursor pushed against a barrier and the input was taken.
-    bool check_edge(const CGPoint at, const double dx, const double dy, const bool dragging) {
-        for (const Barrier& barrier : barriers_) {
-            if (barrier.monitor >= zones_.size())
-                continue;
-            const Rect& zone = zones_[barrier.monitor];
-            double push = 0.0;
-            double along = 0.0;
-            bool at_edge = false;
-            // The cursor stops on the last pixel; movement that still points
-            // outward there is the push.
-            switch (barrier.side) {
-            case Side::left:
-                at_edge = at.x <= zone.x;
-                push = -dx;
-                along = at.y;
-                break;
-            case Side::right:
-                at_edge = at.x >= zone.x + zone.w - 1;
-                push = dx;
-                along = at.y;
-                break;
-            case Side::top:
-                at_edge = at.y <= zone.y;
-                push = -dy;
-                along = at.x;
-                break;
-            case Side::bottom:
-                at_edge = at.y >= zone.y + zone.h - 1;
-                push = dy;
-                along = at.x;
-                break;
-            }
-            const int t = static_cast<int>(std::lround(along));
-            if (!at_edge || push <= 0.0 || t < barrier.span.lo || t > barrier.span.hi)
-                continue;
-            if (!handler_->edge_hit(barrier.id, t, push, dragging))
-                continue;
-            // Two pixels in, clear of the Dock and hot corners, then detach.
-            CGPoint park = at;
-            park.x = std::clamp(park.x, zone.x + 2.0, zone.x + zone.w - 3.0);
-            park.y = std::clamp(park.y, zone.y + 2.0, zone.y + zone.h - 3.0);
-            CGWarpMouseCursorPosition(park);
-            static_cast<void>(grab());
-            return true;
-        }
-        return false;
+        return take ? nullptr : event;
     }
 
     CaptureHandler* handler_{};
@@ -309,10 +245,11 @@ class MacCapture final : public Capture {
     CFRunLoopSourceRef tap_source_{};
     CFRunLoopSourceRef task_source_{};
     CFRunLoopRef loop_{};
-    std::vector<Rect> zones_;
-    std::vector<Barrier> barriers_;
     bool grabbed_{};
-    std::bitset<128> modifiers_{};
+    std::bitset<128> held_keys_{};
+    std::bitset<128> pass_keys_{};
+    std::bitset<33> held_buttons_{};
+    std::bitset<33> pass_buttons_{};
     std::mutex mutex_;
     std::vector<std::function<void()>> tasks_;
 };

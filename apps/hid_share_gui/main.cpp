@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 //
-// hid_share_gui: edits the config and shows what the daemon reports.
+// hid_share_gui: shows what the daemon reports, switches by button and records
+// shortcuts. Closing it leaves the daemon running.
 #include "app.hpp"
 #include "look.hpp"
-#include "page.hpp"
 
 #include "process.hpp"
 
@@ -12,13 +12,11 @@
 #include <imgui_impl_opengl3.h>
 
 #include <algorithm>
-#include <string>
 
 int main() {
     if (glfwInit() == GLFW_FALSE)
         return 1;
 #ifdef __APPLE__
-    // macOS only offers a modern context as a core, forward-compatible one.
     const char* shader_version = "#version 150";
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 2);
@@ -29,10 +27,9 @@ int main() {
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 0);
 #endif
-    // Where the toolkit sizes windows in pixels, follow the monitor's scale.
     glfwWindowHint(GLFW_SCALE_TO_MONITOR, GLFW_TRUE);
     GLFWwindow* window =
-        glfwCreateWindow(1040, 760, "hid_share " HID_SHARE_VERSION, nullptr, nullptr);
+        glfwCreateWindow(720, 560, "hid_share " HID_SHARE_VERSION, nullptr, nullptr);
     if (window == nullptr) {
         glfwTerminate();
         return 1;
@@ -42,39 +39,37 @@ int main() {
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
-    // Everything lives in the config; the toolkit keeps no file of its own.
     ImGui::GetIO().IniFilename = nullptr;
     float scale = 1.0F;
     float scale_y = 1.0F;
     glfwGetWindowContentScale(window, &scale, &scale_y);
-    scale = std::clamp(scale, 1.0F, 4.0F);
-    gui::look::setup(scale);
+    gui::look::setup(std::clamp(scale, 1.0F, 4.0F));
     ImGui_ImplGlfw_InitForOpenGL(window, true);
     ImGui_ImplOpenGL3_Init(shader_version);
 
     gui::App app;
     app.program_dir = gui::program_directory();
-    gui::load_config(app);
-    // The daemon is never started on its own: the window has a button for it.
-    gui::poll_daemon(app);
+    gui::poll(app, glfwGetTime());
+    // Nothing to set up: the daemon is started when it is not running.
+    if (!app.running)
+        gui::start_daemon(app, glfwGetTime());
 
     while (glfwWindowShouldClose(window) == GLFW_FALSE) {
-        // A window nobody sees asks the daemon nothing.
         if (glfwGetWindowAttrib(window, GLFW_ICONIFIED) == GLFW_TRUE) {
             glfwWaitEvents();
             continue;
         }
         glfwWaitEventsTimeout(gui::poll_seconds);
+        const double now = glfwGetTime();
+        if (now >= app.next_poll) {
+            hids::reap_detached();
+            gui::poll(app, now);
+            app.next_poll = now + gui::poll_seconds;
+        }
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
         ImGui::NewFrame();
-        if (ImGui::GetTime() >= app.next_poll) {
-            // A daemon started from here that has since ended is collected.
-            hids::reap_detached();
-            gui::poll_daemon(app);
-            app.next_poll = ImGui::GetTime() + gui::poll_seconds;
-        }
-        gui::draw_window(app);
+        gui::draw(app, now);
         ImGui::Render();
         int width = 0;
         int height = 0;
@@ -85,9 +80,6 @@ int main() {
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
         glfwSwapBuffers(window);
     }
-
-    if (app.started_daemon)
-        gui::command(app, "quit");
 
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplGlfw_Shutdown();

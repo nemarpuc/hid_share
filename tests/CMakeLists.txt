@@ -3,20 +3,6 @@ target_include_directories(hid_share_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
 target_link_libraries(hid_share_tests PRIVATE hid_share_core)
 add_test(NAME hid_share.core COMMAND hid_share_tests)
 
-# The settings window's key tables and the ini text they are edited through.
-add_executable(hid_share_keys_tests test_keys.cpp)
-target_include_directories(hid_share_keys_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(hid_share_keys_tests PRIVATE hid_share_core)
-target_compile_definitions(hid_share_keys_tests PRIVATE
-  HID_SHARE_DOCS_DIR="${PROJECT_SOURCE_DIR}/docs")
-add_test(NAME hid_share.keys COMMAND hid_share_keys_tests)
-
-# Clone mode: report descriptors, report building and the plugged-in device reader.
-add_executable(hid_share_clone_tests test_clone.cpp)
-target_include_directories(hid_share_clone_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(hid_share_clone_tests PRIVATE hid_share_core)
-add_test(NAME hid_share.clone COMMAND hid_share_clone_tests)
-
 # The adb program, and the settings folder and state file. This one links libaoahid, whose
 # DLL is not next to the test on Windows, so it is built elsewhere only.
 if(NOT WIN32)
@@ -55,6 +41,11 @@ if(NOT WIN32 AND HID_SHARE_MIMUSB_SOURCE_DIR AND HID_SHARE_TINYUSB_DIR)
   target_include_directories(hid_share_board_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
   target_link_libraries(hid_share_board_tests PRIVATE hid_share_output hid_share_fake_board)
   add_test(NAME hid_share.board COMMAND hid_share_board_tests)
+
+  add_executable(hid_share_daemon_tests test_daemon.cpp)
+  target_include_directories(hid_share_daemon_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_link_libraries(hid_share_daemon_tests PRIVATE hid_share_daemon_lib hid_share_fake_board)
+  add_test(NAME hid_share.daemon COMMAND hid_share_daemon_tests)
 else()
   message(STATUS "hid_share.board is off: set HID_SHARE_MIMUSB_SOURCE_DIR and HID_SHARE_TINYUSB_DIR")
 endif()

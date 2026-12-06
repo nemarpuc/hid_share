@@ -59,17 +59,7 @@ target_link_libraries(hid_share_look PUBLIC hid_share_imgui)
 target_compile_features(hid_share_look PUBLIC cxx_std_20)
 hid_share_warnings(hid_share_look)
 
-add_executable(hid_share_gui WIN32
-  main.cpp
-  app.cpp
-  actions.cpp
-  field.cpp
-  layout_view.cpp
-  mice.cpp
-  page.cpp
-  placement.cpp
-  setup.cpp
-  status_view.cpp)
+add_executable(hid_share_gui WIN32 main.cpp app.cpp)
 # hid_share_output is linked for its process launcher only.
 target_link_libraries(hid_share_gui PRIVATE hid_share_control hid_share_output
                                                hid_share_look)

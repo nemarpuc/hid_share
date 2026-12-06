@@ -19,8 +19,6 @@ constexpr uint32_t send_timeout_ms = 500U;
 constexpr uint32_t pool_slots = 8U;
 constexpr uint32_t close_drain_timeout_ms = 1000U;
 constexpr uint32_t drain_deadline_ms = 600U;
-// How long a Node added to an open phone waits for Android to register it.
-constexpr int64_t node_settle_ns = 150'000'000;
 constexpr uint32_t destroy_timeout_ms = 2000U;
 constexpr int max_slots = 8;
 
@@ -30,12 +28,6 @@ static_assert(proxy_refused == AOAHID_ADB_PROXY_ERR_ARGUMENT);
 // these. Same list and order as android-macro-player's media_usages.
 constexpr uint16_t media_usages[] = {0x00B5, 0x00B6, 0x00B7, 0x00CD, 0x00E2, 0x00E9, 0x00EA,
                                      0x0223, 0x0224, 0x0238, 0x0201, 0x006F, 0x0070};
-
-// A close consumes the Node with every result but these, an error included.
-bool node_consumed(const aoahid_result closed) noexcept {
-    return closed != AOAHID_ERR_PARAM && closed != AOAHID_ERR_UNSET_FIELD &&
-           closed != AOAHID_CLOSE_PENDING;
-}
 
 aoahid_device_options device_options() noexcept {
     aoahid_device_options options{};
@@ -131,41 +123,6 @@ aoahid_result create_toggle(aoahid_spec** spec) noexcept {
     return aoahid_spec_create_toggle(&options, spec);
 }
 
-// Declares an optional field when its maximum is given.
-void optional_field(const std::optional<uint32_t>& maximum, const std::optional<uint32_t>& bits,
-                    uint32_t& enable, aoahid_integer_field& out) noexcept {
-    if (!maximum)
-        return;
-    enable = 1U;
-    out = field(0, static_cast<int32_t>(*maximum), bits.value_or(bits_to_hold(*maximum)));
-}
-
-aoahid_result create_touchscreen(const Size size, const TouchHid& hid,
-                                 aoahid_spec** spec) noexcept {
-    aoahid_touchscreen_options options{};
-    options.struct_size = static_cast<uint32_t>(sizeof(options));
-    // Contact 0 is the click, contact 1 the scroll; one report carries both.
-    options.maximum_contacts = hid.maximum_contacts.value_or(2U);
-    options.contacts_per_report = hid.contacts_per_report.value_or(2U);
-    options.contact_id = field(0, static_cast<int32_t>(hid.contact_id_max.value_or(15U)),
-                               hid.contact_id_bits.value_or(4U));
-    const auto coordinate_bits = [&](const int32_t extent) {
-        return hid.coordinate_bits.value_or(bits_to_hold(extent - 1));
-    };
-    options.x = field(0, size.w - 1, coordinate_bits(size.w));
-    options.y = field(0, size.h - 1, coordinate_bits(size.h));
-    options.contact_count = field(0, static_cast<int32_t>(hid.contact_count_max.value_or(2U)),
-                                  hid.contact_count_bits.value_or(2U));
-    optional_field(hid.pressure_max, hid.pressure_bits, options.enable_pressure, options.pressure);
-    optional_field(hid.width_max, hid.width_bits, options.enable_width, options.width);
-    optional_field(hid.height_max, hid.height_bits, options.enable_height, options.height);
-    optional_field(hid.azimuth_max, hid.azimuth_bits, options.enable_azimuth, options.azimuth);
-    optional_field(hid.scan_time_max, hid.scan_time_bits, options.enable_scan_time,
-                   options.scan_time);
-    options.scan_time_unit_100us = hid.scan_time_unit_100us.value_or(0U);
-    return aoahid_spec_create_touchscreen(&options, spec);
-}
-
 std::string describe(const aoahid_result result) {
     const aoahid_error_detail* detail = aoahid_last_error();
     // Copy the borrowed strings before aoahid_result_name() replaces them.
@@ -178,8 +135,7 @@ std::string describe(const aoahid_result result) {
 
 class AoaPort final : public Port {
   public:
-    AoaPort(aoahid_context* context, const unsigned buttons) noexcept
-        : context_(context), buttons_(buttons) {}
+    explicit AoaPort(aoahid_context* context) noexcept : context_(context) {}
     ~AoaPort() override { close(); }
 
     [[nodiscard]] aoahid_result open_device(const aoahid_device_info* info) {
@@ -188,10 +144,6 @@ class AoaPort final : public Port {
         if (result != AOAHID_OK)
             device_ = nullptr;
         return result;
-    }
-
-    [[nodiscard]] bool has(const NodeKind kind) const noexcept override {
-        return nodes_[kind] != nullptr;
     }
 
     [[nodiscard]] bool mouse_move(const int32_t dx, const int32_t dy) override {
@@ -209,12 +161,6 @@ class AoaPort final : public Port {
     [[nodiscard]] bool media(const uint16_t usage, const bool down) override {
         return ok(aoahid_toggle_usage(nodes_[node_media], usage, down ? 1U : 0U));
     }
-    [[nodiscard]] bool touch(const unsigned contact, const bool down, const int32_t x,
-                             const int32_t y) override {
-        return ok(
-            aoahid_touchscreen_contact(nodes_[node_touch], contact, down ? 1U : 0U, x, y, nullptr));
-    }
-
     [[nodiscard]] bool flush(const uint8_t nodes) override {
         // Queue every Node's report before waiting on any, so they overlap on
         // the wire instead of running one after another.
@@ -232,66 +178,38 @@ class AoaPort final : public Port {
         return true;
     }
 
-    [[nodiscard]] bool set_nodes(const LinkOptions& options, uint8_t& added) override {
-        added = 0;
+    // Registers the mouse, the keyboard and the media keys, each as a HID device of its own.
+    [[nodiscard]] bool open_nodes() {
         const aoahid_commit_timeouts timeouts = commit_timeouts();
-        // Each Spec is created in its own statement: as a call argument it would
-        // be read before the factory beside it had filled it in.
-        const auto sync = [&](const NodeKind kind, const bool wanted,
-                              const auto create) -> aoahid_result {
-            aoahid_node*& slot = nodes_[kind];
-            if (wanted == (slot != nullptr))
-                return AOAHID_OK;
-            if (!wanted) {
-                // Neutral reports first, then the unregister.
-                const aoahid_result closed = aoahid_node_close(slot, &timeouts);
-                if (node_consumed(closed))
-                    slot = nullptr;
-                return closed;
-            }
+        for (size_t kind = 0; kind < node_kinds; ++kind) {
+            // Each Spec is created in its own statement: as a call argument it would
+            // be read before the factory beside it had filled it in.
             aoahid_spec* spec = nullptr;
-            aoahid_result result = create(&spec);
-            if (result != AOAHID_OK)
-                return result;
-            const aoahid_node_placement placement = node_placement(kind);
-            result = aoahid_node_open(device_, spec, &placement, &timeouts, &slot);
+            aoahid_result result = AOAHID_OK;
+            switch (static_cast<NodeKind>(kind)) {
+            case node_mouse:
+                result = create_mouse(mouse_buttons, &spec);
+                break;
+            case node_keyboard:
+                result = create_keyboard(&spec);
+                break;
+            case node_media:
+                result = create_toggle(&spec);
+                break;
+            }
+            if (!ok(result))
+                return false;
+            const aoahid_node_placement placement = node_placement(static_cast<NodeKind>(kind));
+            result = aoahid_node_open(device_, spec, &placement, &timeouts, &nodes_[kind]);
             // The Node keeps its own reference to the Spec.
             aoahid_spec_release(spec);
-            if (result != AOAHID_OK) {
-                slot = nullptr;
-                return result;
-            }
-            added = static_cast<uint8_t>(added | node_bit(kind));
-            return AOAHID_OK;
-        };
-        aoahid_result result = sync(node_mouse, options.mouse, [&](aoahid_spec** spec) {
-            return create_mouse(buttons_, spec);
-        });
-        if (result == AOAHID_OK)
-            result = sync(node_keyboard, options.keyboard, create_keyboard);
-        if (result == AOAHID_OK)
-            result = sync(node_media, options.media, create_toggle);
-        // A size that changed means a new Spec: the old Node goes first.
-        if (result == AOAHID_OK && nodes_[node_touch] != nullptr && options.touch &&
-            (touch_size_.w != options.touch_size.w || touch_size_.h != options.touch_size.h ||
-             !(touch_hid_ == options.touch_hid))) {
-            result = aoahid_node_close(nodes_[node_touch], &timeouts);
-            if (node_consumed(result))
-                nodes_[node_touch] = nullptr;
-        }
-        if (result == AOAHID_OK) {
-            result = sync(node_touch, options.touch, [&](aoahid_spec** spec) {
-                return create_touchscreen(options.touch_size, options.touch_hid, spec);
-            });
-            if (result == AOAHID_OK) {
-                touch_size_ = options.touch_size;
-                touch_hid_ = options.touch_hid;
+            if (!ok(result)) {
+                nodes_[kind] = nullptr;
+                return false;
             }
         }
-        return ok(result);
+        return true;
     }
-
-    [[nodiscard]] int64_t settle_ns() const noexcept override { return node_settle_ns; }
 
     [[nodiscard]] int start_proxy(const uint16_t port, bool& held, bool& absent) override {
         held = absent = false;
@@ -340,12 +258,8 @@ class AoaPort final : public Port {
     }
 
     aoahid_context* context_;
-    unsigned buttons_;
     aoahid_device* device_{};
     std::array<aoahid_node*, node_kinds> nodes_{};
-    // The size the touch Node was built for.
-    Size touch_size_{};
-    TouchHid touch_hid_;
     aoahid_adb_proxy_context* proxy_{};
     std::string error_;
 };
@@ -389,8 +303,11 @@ class AoaBackend final : public Backend {
         scan_context_ = nullptr;
     }
 
-    [[nodiscard]] std::vector<TargetInfo> scan(const ScanRequest&, std::string& error) override {
+    [[nodiscard]] std::vector<TargetInfo> scan(const ScanRequest& request,
+                                               std::string& error) override {
         std::vector<TargetInfo> phones;
+        if (!request.phones)
+            return phones;
         if (scan_context_ == nullptr) {
             error = "libaoahid is not running";
             return phones;
@@ -411,16 +328,13 @@ class AoaBackend final : public Backend {
             if (info != nullptr) {
                 phone.serial = info->serial != nullptr ? info->serial : "";
                 phone.product = info->product != nullptr ? info->product : "";
-                phone.vendor_id = info->vendor_id;
-                phone.product_id = info->product_id;
             }
             phones.push_back(std::move(phone));
         }
         return phones;
     }
 
-    [[nodiscard]] std::unique_ptr<Port> open(const size_t index, const int slot,
-                                             const LinkOptions& options,
+    [[nodiscard]] std::unique_ptr<Port> open(const size_t index, const int slot, const MimDevice&,
                                              std::string& error) override {
         // The entry of the last scan is borrowed for the whole call.
         const aoahid_device_info* info =
@@ -446,14 +360,13 @@ class AoaBackend final : public Backend {
                 return nullptr;
             }
         }
-        auto port = std::make_unique<AoaPort>(context, options.buttons);
+        auto port = std::make_unique<AoaPort>(context);
         const aoahid_result opened = port->open_device(info);
         if (opened != AOAHID_OK) {
             error = "the phone could not be opened: " + describe(opened);
             return nullptr;
         }
-        uint8_t added = 0;
-        if (!port->set_nodes(options, added)) {
+        if (!port->open_nodes()) {
             error = "the input devices could not be registered: " + port->error();
             return nullptr;
         }

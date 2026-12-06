@@ -2,285 +2,158 @@
 #pragma once
 
 #include "hid_share/config.hpp"
-#include "hid_share/position_cell.hpp"
-#include "hid_share/session.hpp"
+#include "hid_share/keymap.hpp"
 
-#include "adb.hpp"
 #include "capture.hpp"
 #include "hub.hpp"
 #include "usb_watch.hpp"
 
-#include <array>
 #include <atomic>
+#include <bitset>
 #include <condition_variable>
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <set>
-#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
 
 namespace hids {
 
-// Ties the capture backend, the sessions and the USB output together. All of
-// its state is touched only on the capture thread; other threads hand work to
-// it with on_capture().
+// Ties the capture backend, the devices and the USB output together. Its state
+// is touched only on one thread (the capture thread, or the thread waiting for a
+// backend to start); other threads hand work to it with on_main().
 class Daemon final : public CaptureHandler {
   public:
     Daemon();
     ~Daemon() override;
 
-    // Runs until quit() or a signal. Returns the process exit code. A test
-    // passes its own capture backend; otherwise the config's is used.
+    // Runs until quit() or a signal. Returns the process exit code. A test passes
+    // its own capture backend.
     int run(std::unique_ptr<Capture> capture = nullptr);
     void quit();
 
-    // Executes one control command (docs/CONFIG.md) and returns its answer.
-    // Called from the control thread.
+    // Executes one control command (docs/USAGE.md) and returns its answer. Called
+    // from the control thread.
     [[nodiscard]] std::string command(const std::string& line);
 
-    void monitors_changed() override;
-    bool edge_hit(uint32_t barrier, int t, double push, bool button_down) override;
     void motion(double dx, double dy) override;
     void scroll(double wheel, double pan) override;
-    void button(unsigned button, bool down) override;
+    void button(unsigned button, bool down, bool grabbed) override;
     void key(HidKey key, bool down, bool grabbed) override;
     void lost() override;
 
   private:
-    enum class Stage { absent, ready, error };
-
-    struct Phone {
+    struct Device {
         DeviceConfig config;
-        // The port its ADB interface is served on.
-        uint16_t port{};
-        Stage stage{Stage::absent};
-        std::string status{"not connected"};
-        // What went wrong while connecting (the ADB proxy, adb itself); it
-        // explains a value that is then missing.
-        std::string note;
-        std::string serial;
+        Hotkey switch_key;
+        uint16_t adb_port{};
         int link{-1};
         bool proxy{};
-        // How it was opened (see rebuild_phones()).
-        LinkOptions link_options;
-        bool wants_proxy{};
-        // The screen as the files give it, in the orientation they were
-        // measured in, and how far the display is turned from that since
-        // (0, 90, 180 or 270, set by `rotate`; it is not kept when the
-        // device is opened again).
-        Size natural{};
-        int turn{};
-        // The touch rotation in use: the file's, plus the turn.
-        int rotation{-1};
-        AccelMode mode{AccelMode::unknown};
-        // Pixels one count moves the phone's cursor at low speed.
-        double gain{1.0};
-        bool layout_ok{};
-        // Its size and gain are known; where it sits is worked out next.
-        bool measured{};
-        // The display as it is held.
-        Size view{};
-        AccelModel accel;
-        MotionConfig motion;
-        // It touches a monitor: `portal` is its edge there. Otherwise it
-        // sits beside phones_[parent], and `beside` maps that device's edge
-        // (the "PC" side of the portal) onto this one's.
-        bool has_pc{};
-        int parent{-1};
-        Portal beside;
-        Portal portal;
-        // Where its session publishes its position for the status; declared
-        // before the session, which points at it.
-        std::shared_ptr<PositionCell> cell{std::make_shared<PositionCell>()};
-        // Present while the phone is open.
-        std::unique_ptr<Session> session;
+        std::string status;
+        // Input is taken once the phone has registered its HID devices.
         double ready_at{};
     };
-
-    // What the device thread found out about a phone it opened.
     struct Opened {
-        size_t phone{};
-        int link{-1};
-        std::string serial;
-        bool proxy{};
-        LinkOptions options;
-        bool wants_proxy{};
-        uint16_t port{};
-        // Which list of phones it was opened for (see generation_).
+        size_t device{};
         uint64_t generation{};
+        std::string serial;
+        int link{-1};
+        bool proxy{};
         std::string note;
     };
 
-    // What `status` says, as of the last publish_status(): the text that
-    // changes only with the layout, and what is needed to add what changes
-    // with every report. It is built on the capture thread and read on any
-    // other, so a status request never waits for the capture thread.
-    struct PhoneView {
-        std::string serial;
-        int link{-1};
-        bool placed{};
-        // Touch is switched on for it: the status then shows how far a tap
-        // can be from the cursor.
-        bool touch_on{};
-        std::string lines;
-        std::shared_ptr<PositionCell> cell;
-    };
-    struct StatusView {
-        std::string head;
-        std::vector<std::string> serials;
-        std::vector<PhoneView> phones;
-    };
-
-    // Runs a function on the capture thread and waits for it.
-    void on_capture(const std::function<void()>& task);
-    // Hands a task to the capture thread without waiting for it. It is kept
-    // here, not in the backend, so it survives the backend being replaced.
-    void post_capture(std::function<void()> task);
-    // Runs what post_capture() has queued. Capture thread only.
+    void on_main(const std::function<void()>& task);
+    void post_main(std::function<void()> task);
     void run_pending();
-    // Makes a backend and starts it, trying again every 15 s; `given` is
-    // tried once instead. False when none started: a quit came, or `given`
-    // failed. With wait_first the first try comes after the wait.
-    [[nodiscard]] bool start_capture(std::unique_ptr<Capture> given, bool wait_first);
+    // Starts the backend, trying again every few seconds and running posted work
+    // meanwhile. False when a quit came first.
+    [[nodiscard]] bool start_capture(std::unique_ptr<Capture> given);
 
-    [[nodiscard]] std::string load_config();
-    // Takes a config that has read and validated well into use.
-    void adopt_config(Config loaded);
-    void rebuild_phones();
+    [[nodiscard]] std::string reload();
+    void rebuild_devices();
     void device_loop();
-    [[nodiscard]] Opened open_phone(size_t phone, size_t scan_index, const Config& config,
-                                    const DeviceConfig& device, uint16_t port,
-                                    const std::string& serial);
+    [[nodiscard]] Opened open_device(size_t index, size_t scan_index, const Config& config,
+                                     const DeviceConfig& device, uint16_t port);
     void install(Opened opened);
-    [[nodiscard]] LinkOptions link_options_of(const DeviceConfig& device) const;
-    void drop(size_t phone, const std::string& why);
-    // Lays every open phone out again: those on a monitor first, then those
-    // beside another phone, and tells each session its neighbours.
-    void relayout();
-    [[nodiscard]] bool measure(Phone& phone);
-    [[nodiscard]] bool place_on_monitor(Phone& phone);
-    [[nodiscard]] bool place_beside(Phone& phone, const Phone& parent);
-    void set_motion(Phone& phone);
-    void apply_barriers();
+    void drop(size_t index, const std::string& why);
+    void close_device(Device& device);
+
+    // Moves the input to a device, or back to the computer.
+    [[nodiscard]] std::string enter(size_t index);
     void leave();
-    [[nodiscard]] std::string enter_by_command(size_t phone);
-    // The cursor left phones_[from] toward phones_[to], which is beside it.
-    void hop(size_t from, size_t to);
-    void remember(size_t phone);
-    // The phone a name or serial means, or the count of phones.
-    [[nodiscard]] size_t phone_named(const std::string& name) const;
-    // Where the input goes when nothing says which device: the one that had
-    // it last if it is ready, else the first that is.
-    [[nodiscard]] size_t usual_phone() const;
-    void close_phone(Phone& phone);
-    [[nodiscard]] bool hotkey(HidKey key, bool down);
-    // Sends a media key to that phone. False when it is not open.
-    bool send_media(size_t phone, uint16_t usage, bool down);
-    // Where a media key goes when nothing names a device: the one that has
-    // the input, else the one that had it last, or any that is connected.
-    [[nodiscard]] size_t media_phone() const;
-    void save_state(const std::string& key, const std::string& value);
+    // Lets go, on the device that has the input, of every key and button sent to it.
+    void release_remote();
+    // A key or a mouse button (as hotkey_button + n): true when it was a shortcut.
+    bool shortcut(uint16_t usage, bool down);
+    [[nodiscard]] std::string set_device_key(size_t index, const std::string& section,
+                                             const std::string& key, const std::string& value);
+
+    [[nodiscard]] std::string add_command(const std::string& serial);
+    [[nodiscard]] std::string forget_command(const std::string& name);
+
+    // A scan that looks for phones too (asked for by the user or a command), and
+    // one that searches the serial ports for boards. A USB change asks for neither.
+    void request_scan(bool phones, bool probe_boards);
+    void wait_scanned();
     void publish_status();
     [[nodiscard]] std::string render_status();
-
-    // Control commands that take more than a few lines (daemon_commands.cpp).
-    // Each runs on the capture thread and gets the words after the verb.
-    [[nodiscard]] std::string reload_files();
-    [[nodiscard]] std::string rotate_command(std::istringstream& words);
-    [[nodiscard]] std::string media_command(std::istringstream& words);
-    [[nodiscard]] std::string probe_command(std::istringstream& words);
-    [[nodiscard]] std::string connect_command(std::istringstream& words);
-    [[nodiscard]] std::string disconnect_command(std::istringstream& words);
-    [[nodiscard]] std::string forget_command(std::istringstream& words);
-    // The rest of a command line, without the spaces around it.
-    [[nodiscard]] static std::string rest_of(std::istringstream& from);
-
-    // Asks the device thread for a scan now.
-    void request_scan();
-    void wait_scanned();
     [[nodiscard]] static double now() noexcept;
 
     Config config_;
     std::string config_error_;
+    std::string config_ignored_;
+    std::vector<Device> devices_;
+    uint64_t generation_{};
 
     Hub hub_;
+    std::string hub_error_;
     std::unique_ptr<Capture> capture_;
+    // Why the capture backend is not running; empty while it is.
     std::string capture_error_;
-    // Guards capture_ against the threads that post to it or stop it while
-    // the capture thread replaces it, and guards pending_.
-    std::mutex capture_mutex_;
-    std::condition_variable pending_wake_;
+    std::mutex main_mutex_;
+    std::condition_variable main_wake_;
     std::vector<std::function<void()>> pending_;
-    std::vector<Monitor> monitors_;
-    std::vector<std::unique_ptr<Phone>> phones_;
+
     std::atomic<int> active_{-1};
-    std::atomic<bool> paused_{};
     uint8_t modifiers_{};
-    // Each phone's shortcuts, parsed; one per phone, in their order.
-    struct PhoneKeys {
-        Hotkey switch_key;
-        Hotkey lock;
-        Hotkey resync;
-        std::array<Hotkey, media_key_count> media{};
-    };
-    std::vector<PhoneKeys> keys_;
-    // The device that has the input is locked: no edge takes the input off it.
-    std::atomic<bool> locked_{};
-    // The input is on the computer and locked: no edge takes it to a device.
-    // A `switch` key or `enter` still does, and ends the lock.
-    std::atomic<bool> pc_locked_{};
-    // Devices the user asked to connect, by serial: only these are opened, and
-    // one that drops out is opened again when it comes back. Starting the
-    // daemon opens nothing. Capture thread only.
-    std::set<std::string> wanted_;
-    // The serials the last scan found plugged in. Capture thread only.
-    std::set<std::string> plugged_;
-    // The serial of the device that had the input last.
-    std::string last_used_;
-    // Devices that are connected but have no file yet.
+    // Keys and buttons held, as seen; and those sent to the device with the input.
+    std::bitset<256> keys_down_{};
+    std::bitset<256> sent_keys_{};
+    uint32_t sent_buttons_{};
+    std::vector<uint16_t> sent_media_;
+    // The non-modifier key or button of a shortcut that is held: its release is
+    // the shortcut's too, and goes nowhere.
+    uint16_t swallowed_{};
+    double fraction_x_{};
+    double fraction_y_{};
+    double fraction_wheel_{};
+    double fraction_pan_{};
+    // The device whose shortcut the next key press becomes; -1 when none.
+    int learning_{-1};
+
     std::vector<TargetInfo> new_;
-    // Boards are searched for as the daemon starts and when the user asks
-    // (rescan); this is set for each and taken by the next scan.
-    std::atomic<bool> probe_boards_{};
-    // What the last scan could not do. Capture thread only.
     std::string scan_error_;
-    // The media hotkey being held: its key, the usage it sent and to which phone.
-    uint16_t held_media_key_{};
-    uint16_t held_media_usage_{};
-    size_t held_media_phone_{};
-    std::string state_;
-    // Why no capture backend has started yet; guarded by state_mutex_.
-    std::string start_error_;
-    std::mutex state_mutex_;
 
     std::mutex view_mutex_;
-    std::shared_ptr<const StatusView> view_;
+    std::string view_;
 
     UsbWatch watch_;
-    // Devices coming and going are told by watch_; otherwise it is polled.
+    // Devices coming and going are told by watch_ (Linux); elsewhere the bus is polled.
     bool watching_{};
     std::thread device_thread_;
     std::mutex device_mutex_;
     std::condition_variable device_wake_;
     std::condition_variable scan_done_;
-    // Scans asked for and scans made, under device_mutex_.
     uint64_t scans_requested_{};
     uint64_t scans_finished_{};
-    std::atomic<bool> stopping_{};
-    // A reload asks the device thread for a scan now; under device_mutex_.
     bool wake_{};
-    // Counts the rebuilds of phones_; capture thread only.
-    uint64_t generation_{};
-    // Set once the capture backend runs; commands arriving earlier are
-    // answered without touching it.
-    std::atomic<bool> ready_{};
-    std::atomic<bool> quit_early_{};
-    // Set once the capture loop has ended; on_capture() stops waiting then.
+    bool scan_phones_{};
+    bool probe_boards_{};
+    bool stopping_{};
+
+    std::atomic<bool> quitting_{};
     std::atomic<bool> finished_{};
-    int exit_code_{};
 };
 
 } // namespace hids

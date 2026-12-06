@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 namespace hids {
@@ -30,27 +31,22 @@ inline constexpr uint8_t mod_meta = 8;
 // The modifier bit of a Keyboard page usage 0xE0-0xE7, else 0.
 [[nodiscard]] uint8_t modifier_bit(uint16_t usage) noexcept;
 
+// A key combination: modifiers and one key, or one mouse button (usage
+// hotkey_button + n, for button n). Buttons 1 to 3 are never a hotkey.
+inline constexpr uint16_t hotkey_button = 0xF000;
+
 struct Hotkey {
     uint8_t modifiers{};
     uint16_t usage{};
     [[nodiscard]] bool set() const noexcept { return usage != 0; }
+    [[nodiscard]] bool operator==(const Hotkey&) const = default;
 };
 
-// A media key that a hotkey or the `media` command can send: its name in the
-// config file and its Consumer page usage.
-struct MediaKey {
-    std::string_view name;
-    uint16_t usage;
-};
-inline constexpr MediaKey media_keys[] = {
-    {"previous", 0x00B6},      {"play_pause", 0x00CD},      {"next", 0x00B5},
-    {"brightness_up", 0x006F}, {"brightness_down", 0x0070}, {"volume_up", 0x00E9},
-    {"volume_down", 0x00EA},
-};
-inline constexpr size_t media_key_count = sizeof(media_keys) / sizeof(media_keys[0]);
-
-// Parses "ctrl+alt+s". An empty string gives an unset Hotkey and succeeds.
-// False for an unknown name or a combination without a non-modifier key.
+// Parses "ctrl+alt+s", "ctrl+mouse4" or "key_35" (any Keyboard page usage in hex).
+// An empty string gives an unset Hotkey and succeeds. False for an unknown name or a
+// combination without a non-modifier key.
 [[nodiscard]] bool parse_hotkey(std::string_view text, Hotkey& out) noexcept;
+// The text parse_hotkey() reads back; empty for an unset Hotkey.
+[[nodiscard]] std::string format_hotkey(const Hotkey& hotkey);
 
 } // namespace hids

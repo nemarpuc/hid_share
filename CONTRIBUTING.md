@@ -17,8 +17,9 @@ Format with `clang-format` (see `.clang-format`).
 
 ## Where things are
 
-- `src/core`: arithmetic and config, covered by `tests/test_core.cpp` and described in [docs/MATH.md](docs/MATH.md).
-- `src/capture`: one backend per way of reading this computer's input.
+- `src/core`: config files and shortcut names, covered by `tests/test_core.cpp`.
+- `src/capture`: one keyboard and mouse backend per system.
+- `src/daemon`: the daemon (`tests/test_daemon.cpp` runs it end to end), the control socket and the settings folder.
 - `src/output`: the links to devices. A `Backend` finds targets and a `Port` is one open target (`aoa_port.cpp`, `mim_port.cpp`).
 - `apps/`: `hid_share_daemon`, `hid_share` (CLI) and `hid_share_gui`.
 

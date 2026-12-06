@@ -77,15 +77,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y ninja-build pkg-config \
-            meson python3-attr python3-jinja2 curl bzip2 \
-            libwayland-dev libwayland-bin libdbus-1-dev \
-            libxcb1-dev libxcb-xfixes0-dev libxcb-xinput-dev libxcb-randr0-dev \
+            libwayland-dev libwayland-bin \
             libxkbcommon-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev \
             libxi-dev libxext-dev libgl1-mesa-dev xvfb libgl1-mesa-dri libegl1
-
-      - name: Build libei
-        if: matrix.platform == 'linux'
-        run: .github/scripts/build-libei.sh
 
       - name: Download libaoahid release asset
         shell: bash

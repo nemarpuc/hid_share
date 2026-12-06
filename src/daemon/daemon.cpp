@@ -1,56 +1,48 @@
 // SPDX-License-Identifier: MIT
 #include "daemon.hpp"
 
+#include "hid_share/ini_edit.hpp"
+
+#include "adb.hpp"
+#include "paths.hpp"
 #include "store.hpp"
 
 #include <aoahid_adb_proxy.h>
 
-#include "paths.hpp"
-
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <cmath>
-#include <condition_variable>
 #include <cstdio>
 #include <deque>
 #include <filesystem>
 #include <fstream>
-#include <functional>
 #include <future>
-#include <mutex>
 #include <sstream>
-
-#ifdef _WIN32
-#include <windows.h>
-#endif
 
 namespace hids {
 namespace {
 
-// A Node rejects or drops the first reports after it opens (libaoahid
-// docs/TARGET_MATRIX.md), so a phone is not crossed to before this passes.
+// A phone drops the first reports after its HID devices register.
 constexpr double settle_seconds = 0.15;
+// How often the open links are asked whether they are still there.
 constexpr auto health_period = std::chrono::milliseconds(250);
-// How long the adb server takes to let go of the phones once it is stopped.
+// Without a USB watch (Windows, macOS) the bus is scanned this often while an
+// enabled device is not open.
+constexpr auto poll_period = std::chrono::seconds(3);
+// A capture backend that would not start (a permission not given yet) is tried
+// again this often.
+constexpr auto retry_wait = std::chrono::seconds(3);
 constexpr auto adb_release_wait = std::chrono::milliseconds(800);
-// A capture backend that would not start is tried again after 15 seconds.
-constexpr auto retry_wait = std::chrono::seconds(15);
-// After adb's server is stopped, the proxy is tried again this often.
 constexpr int proxy_retries = 5;
 constexpr auto proxy_retry_step = std::chrono::milliseconds(200);
 
-// Next to the state file; the daemon has no terminal when it is started at
-// login or from the settings window.
 std::string log_file() { return (std::filesystem::path(settings_dir()) / "daemon.log").string(); }
 
-// Files are written on a thread of their own: the capture thread handles
-// the input, and a disk that is slow must not hold it. Jobs run in the order
-// they were posted, and all of them run before the writer ends.
-class Writer {
+// The log is written on a thread of its own: a slow disk never holds up input.
+class LogWriter {
   public:
-    Writer() : thread_([this] { loop(); }) {}
-    ~Writer() {
+    LogWriter() : thread_([this] { loop(); }) {}
+    ~LogWriter() {
         {
             const std::lock_guard<std::mutex> lock(mutex_);
             done_ = true;
@@ -58,13 +50,13 @@ class Writer {
         wake_.notify_one();
         thread_.join();
     }
-    Writer(const Writer&) = delete;
-    Writer& operator=(const Writer&) = delete;
+    LogWriter(const LogWriter&) = delete;
+    LogWriter& operator=(const LogWriter&) = delete;
 
-    void post(std::function<void()> job) {
+    void post(std::string line) {
         {
             const std::lock_guard<std::mutex> lock(mutex_);
-            jobs_.push_back(std::move(job));
+            lines_.push_back(std::move(line));
         }
         wake_.notify_one();
     }
@@ -73,79 +65,42 @@ class Writer {
     void loop() {
         std::unique_lock<std::mutex> lock(mutex_);
         for (;;) {
-            wake_.wait(lock, [this] { return done_ || !jobs_.empty(); });
-            while (!jobs_.empty()) {
-                std::function<void()> job = std::move(jobs_.front());
-                jobs_.pop_front();
-                lock.unlock();
-                job();
-                lock.lock();
+            wake_.wait(lock, [this] { return done_ || !lines_.empty(); });
+            std::deque<std::string> lines;
+            lines.swap(lines_);
+            lock.unlock();
+            if (!lines.empty()) {
+                std::ofstream file(log_file(), std::ios::app);
+                for (const std::string& line : lines)
+                    file << line << "\n";
             }
-            if (done_)
+            lock.lock();
+            if (done_ && lines_.empty())
                 return;
         }
     }
 
     std::mutex mutex_;
     std::condition_variable wake_;
-    std::deque<std::function<void()>> jobs_;
+    std::deque<std::string> lines_;
     bool done_{};
     std::thread thread_;
 };
 
-std::atomic<Writer*> writer{nullptr};
-
-// Files are written through one Writer while a daemon runs.
-struct WriterScope {
-    Writer owned;
-    WriterScope() { writer.store(&owned); }
-    ~WriterScope() { writer.store(nullptr); }
-};
-
-void write_later(std::function<void()> job) {
-    if (Writer* const active = writer.load())
-        active->post(std::move(job));
-    else
-        job();
-}
+std::atomic<LogWriter*> log_writer{nullptr};
 
 void log_line(const std::string& text) {
-    std::fprintf(stderr, "hid_share: %s\n", text.c_str());
-    write_later([text] {
-        std::ofstream file(log_file(), std::ios::app);
-        file << text << "\n";
-    });
+    const auto stamp = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    char clock[16] = "";
+    if (const std::tm* local = std::localtime(&stamp))
+        std::strftime(clock, sizeof clock, "%H:%M:%S", local);
+    std::string line = std::string(clock) + " " + text;
+    std::fprintf(stderr, "hid_share: %s\n", line.c_str());
+    if (LogWriter* writer = log_writer.load())
+        writer->post(std::move(line));
 }
 
-const char* mode_name(const AccelMode mode) noexcept {
-    switch (mode) {
-    case AccelMode::exact:
-        return "exact";
-    case AccelMode::curve:
-        return "curve";
-    case AccelMode::unknown:
-        return "unknown";
-    }
-    return "unknown";
-}
-
-const char* side_text(const Side side) noexcept {
-    switch (side) {
-    case Side::left:
-        return "left";
-    case Side::right:
-        return "right";
-    case Side::top:
-        return "top";
-    case Side::bottom:
-        return "bottom";
-    }
-    return "right";
-}
-
-// A string that came from outside (a USB descriptor, an error text) as it
-// may appear in a status line: the answer is one `key=value` per line, so a
-// line break inside a value would read as another key.
+// A string from outside (a USB descriptor, an error text) on one status line.
 std::string one_line(std::string text) {
     for (char& c : text) {
         if (static_cast<unsigned char>(c) < 0x20 || c == 0x7F)
@@ -154,113 +109,26 @@ std::string one_line(std::string text) {
     return text;
 }
 
-#ifdef __linux__
-// The most mouse buttons any connected pointing device reports, read from
-// each input device's key capability bitmap; 0 when none could be read.
-unsigned count_mouse_buttons() {
-    unsigned most = 0;
-    std::error_code ignored;
-    for (const auto& entry : std::filesystem::directory_iterator("/sys/class/input", ignored)) {
-        if (entry.path().filename().string().rfind("event", 0) != 0)
-            continue;
-        std::ifstream file(entry.path() / "device" / "capabilities" / "key");
-        std::vector<unsigned long long> words;
-        std::string word;
-        // Hexadecimal words, the most significant first.
-        while (file >> word)
-            words.push_back(std::strtoull(word.c_str(), nullptr, 16));
-        const auto bit = [&words](const unsigned index) {
-            const size_t from_end = index / 64;
-            return from_end < words.size() &&
-                   ((words[words.size() - 1 - from_end] >> (index % 64)) & 1ULL) != 0;
-        };
-        // BTN_LEFT; a device without it is not a mouse.
-        if (!bit(0x110))
-            continue;
-        unsigned buttons = 0;
-        for (unsigned code = 0x110; code <= 0x117; ++code)
-            buttons += bit(code) ? 1U : 0U;
-        most = std::max(most, buttons);
-    }
-    return most;
-}
-#elif defined(_WIN32)
-// Windows reports the mouse with the most buttons; 0 when there is none.
-unsigned count_mouse_buttons() {
-    return static_cast<unsigned>(std::clamp(GetSystemMetrics(SM_CMOUSEBUTTONS), 0, 8));
-}
-#else
-unsigned count_mouse_buttons() { return 0; }
-#endif
-
-// What the phone is opened with.
-LinkOptions link_options_for(const Config& config, const DeviceConfig& device) {
-    LinkOptions options;
-    options.buttons = config.mouse_buttons;
-    options.mouse = mouse_of(config, device);
-    options.keyboard = keyboard_of(config, device);
-    options.media = media_of(config, device);
-    // The touchscreen Spec is the real size, turned by the rotation; without
-    // them there is no Node, and status says so (touch_state()).
-    options.touch = touch_of(config, device).enabled && has_real_size(device) &&
-                    device.rotation >= 0;
-    options.touch_size =
-        touch_raw_size({device.real_width, device.real_height}, device.rotation);
-    options.touch_hid = device.touch_hid;
-    // Only a board has these; a phone's must not change when they do.
-    if (device.link == LinkKind::mim) {
-        // Every value is the file's own; one it does not give stays unset and the board is not opened.
-        options.mim = device.mim;
-        options.node_usb = device.mim.node;
-        // A clone brings its own ids, strings and power values, and has no touchscreen.
-        if (device.clone) {
-            const CloneDevice& copy = device.clone->device;
-            options.clone = device.clone;
-            options.touch = false;
-            options.mim.vendor_id = copy.vendor_id;
-            options.mim.product_id = copy.product_id;
-            options.mim.manufacturer = copy.manufacturer;
-            options.mim.product = copy.product;
-            options.mim.serial = copy.serial;
-            options.mim.serial_from_chip_id = false;
-            options.mim.bcd_device = copy.bcd_device;
-            options.mim.max_power_ma = static_cast<uint16_t>(copy.max_power_ma);
-            options.mim.self_powered = copy.self_powered;
-            options.mim.remote_wakeup = copy.remote_wakeup;
-        }
-    }
-    return options;
-}
-
 Transport transport_of(const LinkKind link) noexcept {
     return link == LinkKind::mim ? Transport::mim : Transport::aoa;
 }
 
-// Why a device cannot be opened whatever else is true of it; empty when it
-// can. Nothing is guessed in place of a value that was not given.
-std::string unopenable(const DeviceConfig& device) {
-    if (device.link == LinkKind::unset)
-        return "link is not set: add link = aoa (a phone) or link = mim (a board) to its file";
-    if (device.link == LinkKind::mim && device.mim.port.empty())
-        return "the board's port is not set";
-    return {};
+std::string rest_of(std::istringstream& from) {
+    std::string text;
+    std::getline(from, text);
+    const size_t first = text.find_first_not_of(" \t");
+    const size_t last = text.find_last_not_of(" \t\r");
+    return first == std::string::npos ? std::string() : text.substr(first, last - first + 1);
 }
 
-// What status says about touch.
-std::string touch_state(const Config& config, const DeviceConfig& device) {
-    if (!touch_of(config, device).enabled)
-        return "off";
-    std::string missing;
-    const auto lack = [&](const char* name) {
-        missing += (missing.empty() ? "" : ", ") + std::string(name);
-    };
-    if (device.real_width < 2)
-        lack("real_width");
-    if (device.real_height < 2)
-        lack("real_height");
-    if (device.rotation < 0)
-        lack("rotation");
-    return missing.empty() ? "on" : "not set: " + missing;
+// Splits "NAME VALUE" where NAME may hold spaces: VALUE is the last word.
+bool split_last(const std::string& text, std::string& name, std::string& value) {
+    const size_t space = text.find_last_of(' ');
+    if (space == std::string::npos)
+        return false;
+    name = text.substr(0, text.find_last_not_of(' ', space) + 1);
+    value = text.substr(space + 1);
+    return !name.empty();
 }
 
 } // namespace
@@ -273,29 +141,31 @@ double Daemon::now() noexcept {
         .count();
 }
 
-void Daemon::post_capture(std::function<void()> task) {
-    const std::lock_guard<std::mutex> lock(capture_mutex_);
+// ---- The main thread ----
+
+void Daemon::post_main(std::function<void()> task) {
+    const std::lock_guard<std::mutex> lock(main_mutex_);
     pending_.push_back(std::move(task));
     if (capture_ != nullptr)
         capture_->post([this] { run_pending(); });
     else
-        pending_wake_.notify_one();
+        main_wake_.notify_one();
 }
 
 void Daemon::run_pending() {
     std::vector<std::function<void()>> tasks;
     {
-        const std::lock_guard<std::mutex> lock(capture_mutex_);
+        const std::lock_guard<std::mutex> lock(main_mutex_);
         tasks.swap(pending_);
     }
     for (const std::function<void()>& task : tasks)
         task();
 }
 
-void Daemon::on_capture(const std::function<void()>& task) {
+void Daemon::on_main(const std::function<void()>& task) {
     auto done = std::make_shared<std::promise<void>>();
     std::future<void> finished = done->get_future();
-    post_capture([task, done] {
+    post_main([task, done] {
         task();
         done->set_value();
     });
@@ -305,237 +175,83 @@ void Daemon::on_capture(const std::function<void()>& task) {
     }
 }
 
-void Daemon::save_state(const std::string& key, const std::string& value) {
-    std::string text;
-    {
-        const std::lock_guard<std::mutex> lock(state_mutex_);
-        state_ = state_set(state_, key, value);
-        text = state_;
-    }
-    write_later([text] { static_cast<void>(write_file(state_file_path(), text)); });
-}
-
-std::string Daemon::load_config() {
-    Config loaded;
-    const std::string error = load_store(loaded);
-    if (!error.empty())
-        return error;
-    adopt_config(std::move(loaded));
-    return {};
-}
-
-void Daemon::adopt_config(Config loaded) {
-    config_ = std::move(loaded);
-    keys_.assign(config_.devices.size(), PhoneKeys{});
-    for (size_t index = 0; index < config_.devices.size(); ++index) {
-        const DeviceKeys& from = config_.devices[index].keys;
-        PhoneKeys& to = keys_[index];
-        static_cast<void>(parse_hotkey(from.switch_key, to.switch_key));
-        static_cast<void>(parse_hotkey(from.lock, to.lock));
-        static_cast<void>(parse_hotkey(from.resync, to.resync));
-        for (size_t key = 0; key < media_key_count; ++key)
-            static_cast<void>(parse_hotkey(from.media[key], to.media[key]));
-    }
-}
-
-// What the phone is opened with. Only the number of buttons is fixed by it:
-// the Nodes are added and removed on the open phone.
-LinkOptions Daemon::link_options_of(const DeviceConfig& device) const {
-    return link_options_for(config_, device);
-}
-
-void Daemon::rebuild_phones() {
-    // Indexes into the old list end here.
-    if (active_ >= 0)
-        leave();
-    std::vector<std::unique_ptr<Phone>> before = std::move(phones_);
-    phones_.clear();
-    // A phone the device thread is still opening belongs to the list that
-    // is gone; install() recognises it by this number.
-    ++generation_;
-    for (size_t index = 0; index < config_.devices.size(); ++index) {
-        const DeviceConfig& device = config_.devices[index];
-        const uint16_t port = adb_port_of(config_, index);
-        const LinkOptions options = link_options_of(device);
-        std::unique_ptr<Phone> phone;
-        // An open phone is not closed for a change that leaves how it was
-        // opened as it is: placement, motion and values are applied to it
-        // as it is.
-        for (std::unique_ptr<Phone>& old : before) {
-            if (old == nullptr || old->link < 0 || !device.enabled || device.serial.empty() ||
-                old->serial != device.serial || old->port != port ||
-                old->wants_proxy != device.adb_proxy ||
-                old->link_options.buttons != options.buttons ||
-                old->config.link != device.link || !(old->link_options.mim == options.mim))
-                continue;
-            phone = std::move(old);
-            break;
-        }
-        if (phone == nullptr)
-            phone = std::make_unique<Phone>();
-        phone->config = device;
-        phone->port = port;
-        // A phone that stays open is paced as the new files say, and has the
-        // Nodes the files name.
-        if (phone->link >= 0) {
-            hub_.set_nodes(phone->link, options);
-            phone->link_options = options;
-            const ReportRate rate = report_rate_of(config_, device);
-            hub_.set_rate(phone->link, rate.hz, rate.every);
-        }
-        if (phone->link < 0) {
-            if (!device.enabled)
-                phone->status = "disabled";
-            else if (device.serial.empty())
-                phone->status = "waits for a device: connect one to give it this profile";
-            else if (!unopenable(device).empty())
-                phone->status = unopenable(device);
-        }
-        phones_.push_back(std::move(phone));
-    }
-    for (const std::unique_ptr<Phone>& old : before) {
-        if (old != nullptr)
-            close_phone(*old);
-    }
-    relayout();
-}
-
-bool Daemon::start_capture(std::unique_ptr<Capture> given, bool wait_first) {
-    const bool injected = given != nullptr;
-    for (bool wait = wait_first;; wait = true) {
-        if (wait) {
-            // There is no backend to hand work to: it is done here instead.
+bool Daemon::start_capture(std::unique_ptr<Capture> given) {
+    for (bool first = true;; first = false) {
+        if (!first) {
             const auto until = std::chrono::steady_clock::now() + retry_wait;
-            std::unique_lock<std::mutex> lock(capture_mutex_);
-            while (!quit_early_.load(std::memory_order_acquire)) {
+            std::unique_lock<std::mutex> lock(main_mutex_);
+            while (!quitting_.load()) {
                 if (!pending_.empty()) {
                     lock.unlock();
                     run_pending();
                     lock.lock();
-                } else if (pending_wake_.wait_until(lock, until) == std::cv_status::timeout) {
+                } else if (main_wake_.wait_until(lock, until) == std::cv_status::timeout) {
                     break;
                 }
             }
         }
-        if (quit_early_.load(std::memory_order_acquire))
+        if (quitting_.load())
             return false;
-
-        CaptureEnv env;
-        {
-            const std::lock_guard<std::mutex> lock(state_mutex_);
-            env.restore_token = state_get(state_, "restore_token");
-        }
-        env.save_restore_token = [this](const std::string& token) {
-            save_state("restore_token", token);
-        };
-        std::string error;
-        std::vector<std::unique_ptr<Capture>> candidates;
-        if (injected)
-            candidates.push_back(std::move(given));
-        else
-            candidates = capture_candidates(config_.backend, error);
-        for (std::unique_ptr<Capture>& candidate : candidates) {
-            error = candidate->start(*this, env);
-            if (error.empty()) {
-                const std::lock_guard<std::mutex> lock(capture_mutex_);
+        std::unique_ptr<Capture> candidate = given != nullptr ? std::move(given) : make_capture();
+        const std::string error = candidate->start(*this);
+        if (error.empty()) {
+            {
+                const std::lock_guard<std::mutex> lock(main_mutex_);
                 capture_ = std::move(candidate);
-                return true;
             }
-            error = std::string(candidate->name()) + ": " + error;
-            log_line(error);
+            if (!capture_error_.empty() || first)
+                log_line(std::string("watching the keyboard and mouse (") + capture_->name() + ")");
+            capture_error_.clear();
+            publish_status();
+            return true;
         }
-        {
-            const std::lock_guard<std::mutex> lock(state_mutex_);
-            start_error_ = error;
-        }
-        if (injected)
-            return false;
+        if (capture_error_ != error)
+            log_line(std::string(candidate->name()) + ": " + error);
+        capture_error_ = error;
+        publish_status();
     }
 }
 
-int Daemon::run(std::unique_ptr<Capture> capture) {
+int Daemon::run(std::unique_ptr<Capture> given) {
     // Each run starts the log over, so it never grows without bound.
     {
         const std::ofstream fresh(log_file(), std::ios::trunc);
     }
-    const WriterScope files;
-    config_error_ = load_config();
+    LogWriter writer;
+    log_writer.store(&writer);
+    log_line("hid_share daemon started");
+
+    config_error_ = load_store(config_, &config_ignored_);
     if (!config_error_.empty())
         log_line(config_error_);
-    static_cast<void>(read_file(state_file_path(), state_));
-    last_used_ = state_get(state_, "last_used");
+    else if (!config_ignored_.empty())
+        log_line("ignored (not used by this version): " + config_ignored_);
+    rebuild_devices();
 
-    std::string error = hub_.start();
-    if (!error.empty()) {
-        log_line(error);
-        return 1;
-    }
+    hub_error_ = hub_.start();
+    if (!hub_error_.empty())
+        log_line(hub_error_);
 
-    // A backend may be unavailable only for now: the desktop's permission
-    // dialog went unanswered, or the session is still coming up at login.
-    // The daemon stays, says why through `status`, and tries again.
-    const bool injected = capture != nullptr;
-    if (!start_capture(std::move(capture), false)) {
-        if (injected)
-            return 1;
-        hub_.stop();
-        return 0;
-    }
-    log_line(std::string("capturing input with ") + capture_->name());
-    monitors_ = capture_->monitors();
-    rebuild_phones();
-
-    watching_ = false;
-    // The first scan, made as the daemon starts, also searches for boards.
-    probe_boards_.store(true);
+    // Devices are found and opened whether or not the keyboard can be watched yet.
     device_thread_ = std::thread([this] { device_loop(); });
-    for (;;) {
-        // quit() sets quit_early_ and then reads ready_; this sets ready_ and
-        // then reads quit_early_. Sequentially consistent, so one of the two
-        // sees the other and a quit is never lost between them.
-        ready_.store(true);
-        const auto started = std::chrono::steady_clock::now();
-        // A quit that came while starting up had nothing to stop yet.
-        if (quit_early_.load())
-            break;
-        capture_->run();
-        if (quit_early_.load(std::memory_order_acquire) || injected)
-            break;
+    watching_ = watch_.start([this] { request_scan(false, false); });
 
-        // The desktop ended the capture (its compositor or X server went
-        // away, or it closed the session). The phones stay open and another
-        // backend is started, as at startup.
-        ready_.store(false, std::memory_order_release);
+    const bool injected = given != nullptr;
+    while (start_capture(std::move(given))) {
+        run_pending();
+        capture_->run();
+        if (quitting_.load() || injected)
+            break;
+        // The system ended the capture (the session went away): start over.
         lost();
-        // The backend that is gone will not report what was held as let go.
-        if (held_media_usage_ != 0) {
-            static_cast<void>(send_media(held_media_phone_, held_media_usage_, false));
-            held_media_usage_ = held_media_key_ = 0;
-        }
-        modifiers_ = 0;
-        const std::string ended = std::string(capture_->name()) + ": the capture ended";
-        log_line(ended);
-        {
-            const std::lock_guard<std::mutex> lock(state_mutex_);
-            start_error_ = ended;
-        }
+        capture_error_ = std::string(capture_->name()) + ": the capture ended";
+        log_line(capture_error_);
         std::unique_ptr<Capture> old;
         {
-            const std::lock_guard<std::mutex> lock(capture_mutex_);
+            const std::lock_guard<std::mutex> lock(main_mutex_);
             old = std::move(capture_);
         }
         old.reset();
-        // A command let through just before is answered now, not after the
-        // next backend has started, which can take as long as its dialog.
-        run_pending();
-        // One that ended as soon as it started is not tried again at once.
-        const bool brief = std::chrono::steady_clock::now() - started < retry_wait;
-        if (!start_capture(nullptr, brief))
-            break;
-        log_line(std::string("capturing input with ") + capture_->name());
-        monitors_ = capture_->monitors();
-        relayout();
-        run_pending();
         publish_status();
     }
 
@@ -546,203 +262,279 @@ int Daemon::run(std::unique_ptr<Capture> capture) {
         stopping_ = true;
     }
     device_wake_.notify_all();
+    scan_done_.notify_all();
     device_thread_.join();
 
     if (active_ >= 0)
         leave();
     bool any_proxy = false;
-    for (const std::unique_ptr<Phone>& phone : phones_) {
-        any_proxy = any_proxy || phone->proxy;
-        close_phone(*phone);
+    for (Device& device : devices_) {
+        any_proxy = any_proxy || device.proxy;
+        close_device(device);
     }
     hub_.stop();
-    // adb claims a phone only when it first appears, so its server has to
-    // start over to see the phones this process served. Only done when one
-    // was: adb is not otherwise touched.
+    // adb claims a phone only when it first appears, so its server starts over
+    // to see the phones this process served.
     if (any_proxy && config_.adb_kill_server)
         Adb(config_.adb_path).kill_server();
-    return exit_code_;
+    log_line("hid_share daemon stopped");
+    log_writer.store(nullptr);
+    return 0;
 }
 
 void Daemon::quit() {
-    quit_early_.store(true);
+    quitting_.store(true);
     {
-        const std::lock_guard<std::mutex> lock(capture_mutex_);
-        // Before it is ready the run loop sees quit_early_ itself, and some
-        // backends can only be stopped once they run.
-        if (capture_ != nullptr && ready_.load())
+        const std::lock_guard<std::mutex> lock(main_mutex_);
+        if (capture_ != nullptr)
             capture_->stop();
     }
-    pending_wake_.notify_all();
+    main_wake_.notify_all();
 }
 
-void Daemon::close_phone(Phone& phone) {
-    if (phone.link >= 0) {
-        hub_.close(phone.link);
+// ---- Devices ----
+
+std::string Daemon::reload() {
+    Config loaded;
+    std::string ignored;
+    const std::string error = load_store(loaded, &ignored);
+    if (!error.empty()) {
+        config_error_ = error;
+        publish_status();
+        return "error=" + error;
     }
-    phone.link = -1;
-    phone.proxy = phone.wants_proxy = false;
-    phone.session.reset();
-    phone.layout_ok = phone.measured = false;
-    phone.stage = Stage::absent;
-    phone.status = "not connected";
+    if (!ignored.empty() && ignored != config_ignored_)
+        log_line("ignored (not used by this version): " + ignored);
+    config_ = std::move(loaded);
+    config_error_.clear();
+    config_ignored_ = ignored;
+    rebuild_devices();
+    request_scan(true, false);
+    return "ok";
 }
 
-void Daemon::request_scan() {
+void Daemon::rebuild_devices() {
+    if (active_ >= 0)
+        leave();
+    std::vector<Device> before = std::move(devices_);
+    devices_.clear();
+    ++generation_;
+    for (size_t index = 0; index < config_.devices.size(); ++index) {
+        const DeviceConfig& wanted = config_.devices[index];
+        Device device;
+        // A device that stays open as it was opened is kept open.
+        for (Device& old : before) {
+            if (old.link >= 0 && wanted.enabled && old.config.serial == wanted.serial &&
+                old.config.link == wanted.link && old.config.mim == wanted.mim &&
+                old.config.adb_proxy == wanted.adb_proxy &&
+                old.adb_port == adb_port_of(config_, index)) {
+                device = std::move(old);
+                old.link = -1;
+                break;
+            }
+        }
+        device.config = wanted;
+        device.adb_port = adb_port_of(config_, index);
+        static_cast<void>(parse_hotkey(wanted.switch_key, device.switch_key));
+        if (device.link < 0) {
+            device.status = !wanted.enabled                  ? "turned off"
+                            : wanted.link == LinkKind::unset ? "link is not set in its file"
+                                                             : "not connected";
+        }
+        devices_.push_back(std::move(device));
+    }
+    for (Device& old : before)
+        close_device(old);
+    learning_ = -1;
+    publish_status();
+}
+
+void Daemon::close_device(Device& device) {
+    if (device.link >= 0)
+        hub_.close(device.link);
+    device.link = -1;
+    device.proxy = false;
+}
+
+void Daemon::drop(const size_t index, const std::string& why) {
+    Device& device = devices_[index];
+    if (active_ == static_cast<int>(index))
+        leave();
+    close_device(device);
+    device.status = why.empty() ? "disconnected" : "disconnected: " + why;
+    log_line(one_line(label_of(device.config)) + ": " + one_line(device.status));
+    publish_status();
+}
+
+void Daemon::request_scan(const bool phones, const bool probe_boards) {
     {
         const std::lock_guard<std::mutex> lock(device_mutex_);
         wake_ = true;
+        scan_phones_ = scan_phones_ || phones;
+        probe_boards_ = probe_boards_ || probe_boards;
         ++scans_requested_;
     }
     device_wake_.notify_one();
 }
 
-// Waits, a while at most, until every scan asked for so far has been made and
-// its result published.
 void Daemon::wait_scanned() {
     std::unique_lock<std::mutex> lock(device_mutex_);
     const uint64_t target = scans_requested_;
-    scan_done_.wait_for(lock, std::chrono::seconds(3),
+    scan_done_.wait_for(lock, std::chrono::seconds(5),
                         [&] { return scans_finished_ >= target || stopping_; });
 }
 
 void Daemon::device_loop() {
     bool first = true;
-    // A scan was wanted while a phone had the input; it is made afterwards.
     bool postponed = false;
-    // The adb server has to be stopped before a scan that was asked for, or
-    // it keeps the phones it claimed out of sight.
-    bool stop_adb = false;
-    // The requests the next scan answers.
-    uint64_t owed = 0;
+    bool postponed_phones = false;
+    auto next_poll = std::chrono::steady_clock::now();
     for (;;) {
-        // A reload asks for a scan now, which the scan period does not hold
-        // back. The first pass is a scan too: the daemon looks for devices
-        // when it starts.
-        bool asked = first;
-        if (!first) {
+        bool woken = first;
+        bool phones = false;
+        bool probe = false;
+        uint64_t owed = 0;
+        {
             std::unique_lock<std::mutex> lock(device_mutex_);
-            device_wake_.wait_for(lock, health_period, [this] { return stopping_ || wake_; });
-            asked = wake_;
-            wake_ = false;
-            owed = scans_requested_;
+            if (!first)
+                device_wake_.wait_for(lock, health_period, [this] { return stopping_ || wake_; });
             if (stopping_)
                 return;
+            woken = woken || wake_;
+            wake_ = false;
+            phones = scan_phones_;
+            probe = probe_boards_;
+            owed = scans_requested_;
         }
         first = false;
-        if (stopping_)
-            return;
 
         struct Missing {
-            size_t phone;
-            DeviceConfig device;
+            size_t index;
+            DeviceConfig config;
             uint16_t port;
             uint64_t generation;
         };
         std::vector<Missing> missing;
-        std::vector<std::string> claimed;
         Config config;
         bool remote = false;
         bool dropped = false;
-        on_capture([&] {
-            for (size_t index = 0; index < phones_.size(); ++index) {
-                Phone& phone = *phones_[index];
-                if (phone.link >= 0)
-                    hub_.check(phone.link);
-                if (phone.link >= 0 && !hub_.alive(phone.link)) {
-                    drop(index, hub_.failure(phone.link));
-                    dropped = true;
+        bool any_phone = false;
+        on_main([&] {
+            for (size_t index = 0; index < devices_.size(); ++index) {
+                Device& device = devices_[index];
+                if (device.link >= 0) {
+                    hub_.check(device.link);
+                    if (!hub_.alive(device.link)) {
+                        drop(index, hub_.failure(device.link));
+                        dropped = true;
+                    }
                 }
-                if (phone.link >= 0)
-                    claimed.push_back(phone.serial);
-                else if (phone.config.enabled && !phone.config.serial.empty() &&
-                         unopenable(phone.config).empty() &&
-                         wanted_.count(phone.config.serial) != 0)
-                    missing.push_back({index, phone.config, phone.port, generation_});
+                if (device.config.enabled && device.config.link == LinkKind::aoa)
+                    any_phone = true;
+                if (device.link < 0 && device.config.enabled && !device.config.serial.empty() &&
+                    device.config.link != LinkKind::unset)
+                    missing.push_back({index, device.config, device.adb_port, generation_});
             }
             config = config_;
             remote = active_ >= 0;
         });
+        if (finished_.load())
+            return;
 
-        if (!(asked || dropped || postponed))
+        // Without a USB watch the bus is looked at now and then while a device is missing.
+        const auto clock = std::chrono::steady_clock::now();
+        const bool poll = !watching_ && !missing.empty() && clock >= next_poll;
+        if (poll)
+            next_poll = clock + poll_period;
+        if (!(woken || dropped || postponed || poll))
             continue;
-        stop_adb = stop_adb || asked;
+        // A USB change, a drop or a poll looks for phones only when one is configured.
+        phones = phones || postponed_phones || (any_phone && (woken || dropped || poll));
+        // A scan touches every USB device; it waits while a device has the input.
         if (remote) {
             postponed = true;
+            postponed_phones = phones;
             continue;
         }
-        postponed = false;
-
-        if (stop_adb && config.adb_kill_server && Adb(config.adb_path).kill_server())
+        postponed = postponed_phones = false;
+        {
+            const std::lock_guard<std::mutex> lock(device_mutex_);
+            scan_phones_ = false;
+            probe_boards_ = false;
+        }
+        if (phones && config.adb_kill_server &&
+            std::any_of(config.devices.begin(), config.devices.end(),
+                        [](const DeviceConfig& d) { return d.enabled && d.adb_proxy; }) &&
+            std::any_of(missing.begin(), missing.end(),
+                        [](const Missing& m) { return m.config.adb_proxy; }) &&
+            Adb(config.adb_path).kill_server())
             std::this_thread::sleep_for(adb_release_wait);
-        stop_adb = false;
 
-        std::string error;
-        // The ports of the boards that have a file are listed as they are;
-        // looking for others is done at the start and when asked for.
         ScanRequest request;
-        request.probe_boards = probe_boards_.exchange(false);
+        request.phones = phones;
+        request.probe_boards = probe;
         for (const DeviceConfig& device : config.devices) {
             if (device.enabled && device.link == LinkKind::mim && !device.mim.port.empty())
                 request.board_ports.push_back(device.mim.port);
         }
+        std::string error;
         const std::vector<TargetInfo> found = hub_.scan(request, error);
 
-        on_capture([&] {
-            for (size_t index = 0; index < phones_.size(); ++index) {
-                Phone& phone = *phones_[index];
-                if (phone.link >= 0) {
-                    const bool still_present = std::any_of(
-                        found.begin(), found.end(),
-                        [&](const TargetInfo& info) { return info.serial == phone.serial; });
-                    if (!still_present)
-                        drop(index, "unplugged");
-                }
-            }
-            claimed.clear();
-            missing.clear();
-            for (size_t index = 0; index < phones_.size(); ++index) {
-                Phone& phone = *phones_[index];
-                if (phone.link >= 0) {
-                    claimed.push_back(phone.serial);
-                } else if (phone.config.enabled && !phone.config.serial.empty() &&
-                           unopenable(phone.config).empty() &&
-                           wanted_.count(phone.config.serial) != 0) {
-                    missing.push_back({index, phone.config, phone.port, generation_});
-                }
+        std::vector<std::string> claimed;
+        on_main([&] {
+            for (size_t index = 0; index < devices_.size(); ++index) {
+                Device& device = devices_[index];
+                if (device.link < 0)
+                    continue;
+                // A phone is only looked for when phones were scanned.
+                const bool present =
+                    (device.config.link == LinkKind::aoa && !phones) ||
+                    std::any_of(found.begin(), found.end(), [&](const TargetInfo& info) {
+                        return info.serial == device.config.serial;
+                    });
+                if (present)
+                    claimed.push_back(device.config.serial);
+                else
+                    drop(index, "unplugged");
             }
         });
-
         for (const Missing& entry : missing) {
             for (size_t index = 0; index < found.size(); ++index) {
-                const std::string& serial = found[index].serial;
-                if (serial != entry.device.serial ||
-                    found[index].transport != transport_of(entry.device.link) ||
-                    std::find(claimed.begin(), claimed.end(), serial) != claimed.end())
+                if (found[index].serial != entry.config.serial ||
+                    found[index].transport != transport_of(entry.config.link) ||
+                    std::find(claimed.begin(), claimed.end(), entry.config.serial) != claimed.end())
                     continue;
-                claimed.push_back(serial);
-                Opened opened =
-                    open_phone(entry.phone, index, config, entry.device, entry.port, serial);
+                claimed.push_back(entry.config.serial);
+                Opened opened = open_device(entry.index, index, config, entry.config, entry.port);
                 opened.generation = entry.generation;
-                on_capture([&] { install(std::move(opened)); });
+                on_main([&] { install(std::move(opened)); });
                 break;
             }
         }
-        // What is plugged in but has no file: shown, and left alone until
-        // it is connected by hand.
-        std::vector<TargetInfo> unknown;
-        for (const TargetInfo& info : found) {
-            const bool known = std::any_of(
-                config.devices.begin(), config.devices.end(),
-                [&](const DeviceConfig& device) { return device.serial == info.serial; });
-            if (!known && valid_serial(info.serial))
-                unknown.push_back(info);
-        }
-        on_capture([&] {
-            plugged_.clear();
-            for (const TargetInfo& info : found)
-                plugged_.insert(info.serial);
+        // What is plugged in and has no file. Phones are listed after a phone scan,
+        // boards after a search; between them the last list stays.
+        on_main([&] {
+            std::vector<TargetInfo> unknown;
+            for (const TargetInfo& info : new_) {
+                const bool rescanned = info.transport == Transport::aoa ? phones : probe;
+                if (!rescanned)
+                    unknown.push_back(info);
+            }
+            for (const TargetInfo& info : found) {
+                const bool rescanned = info.transport == Transport::aoa ? phones : probe;
+                const bool listed =
+                    std::any_of(unknown.begin(), unknown.end(),
+                                [&](const TargetInfo& u) { return u.serial == info.serial; });
+                if (rescanned && !listed && valid_serial(info.serial))
+                    unknown.push_back(info);
+            }
+            std::erase_if(unknown, [&](const TargetInfo& info) {
+                return find_device(config_, info.serial) < config_.devices.size() &&
+                       config_.devices[find_device(config_, info.serial)].serial == info.serial;
+            });
             new_ = std::move(unknown);
+            if (error != scan_error_ && !error.empty())
+                log_line(error);
             scan_error_ = error;
             publish_status();
         });
@@ -754,876 +546,457 @@ void Daemon::device_loop() {
     }
 }
 
-Daemon::Opened Daemon::open_phone(const size_t phone, const size_t scan_index, const Config& config,
-                                  const DeviceConfig& device, const uint16_t port,
-                                  const std::string& serial) {
+Daemon::Opened Daemon::open_device(const size_t index, const size_t scan_index,
+                                   const Config& config, const DeviceConfig& device,
+                                   const uint16_t port) {
     Opened opened;
-    opened.phone = phone;
-    opened.serial = serial;
-    opened.port = port;
-    const LinkOptions options = link_options_for(config, device);
-    opened.options = options;
-    opened.wants_proxy = device.adb_proxy;
-    opened.link = hub_.open(scan_index, options, opened.note);
-    if (opened.link >= 0) {
-        const ReportRate rate = report_rate_of(config, device);
-        hub_.set_rate(opened.link, rate.hz, rate.every);
-    }
-    // The proxy is on only for a device it was switched on for by hand.
-    if (opened.link < 0 || !device.adb_proxy)
+    opened.device = index;
+    opened.serial = device.serial;
+    opened.link = hub_.open(scan_index, device.mim, opened.note);
+    if (opened.link < 0 || device.link != LinkKind::aoa || !device.adb_proxy)
         return opened;
-
     bool held = false;
     bool absent = false;
     int code = hub_.start_proxy(opened.link, port, held, absent);
     if (code != 0 && held && config.adb_kill_server) {
-        // The adb server took the interface when the phone appeared. It lets
-        // go a moment after it ends.
+        // The adb server took the interface when the phone appeared.
         Adb(config.adb_path).kill_server();
         for (int attempt = 0; attempt < proxy_retries && code != 0 && held; ++attempt) {
             std::this_thread::sleep_for(proxy_retry_step);
             code = hub_.start_proxy(opened.link, port, held, absent);
         }
     }
-    if (code != 0) {
-        // No ADB interface just means USB debugging is off.
-        const std::string port_text = std::to_string(port);
-        if (code == AOAHID_ADB_PROXY_ERR_BIND)
-            opened.note = "port " + port_text + " is already in use; choose another";
-        else if (code == AOAHID_ADB_PROXY_ERR_INTERFACE && held)
-            opened.note = "the phone's ADB interface is held by another program";
-        else if (code == AOAHID_ADB_PROXY_ERR_INTERFACE && absent)
-            opened.note = "the phone has no ADB interface: turn USB debugging on";
-        else
-            opened.note = "the ADB proxy could not start on port " + port_text + " (code " +
-                          std::to_string(code) + ")";
-        return opened;
-    }
-    opened.proxy = true;
+    const std::string port_text = std::to_string(port);
+    if (code == 0)
+        opened.proxy = true;
+    else if (code == AOAHID_ADB_PROXY_ERR_BIND)
+        opened.note = "ADB: port " + port_text + " is already in use";
+    else if (code == AOAHID_ADB_PROXY_ERR_INTERFACE && held)
+        opened.note = "ADB: another program holds the phone's ADB interface";
+    else if (code == AOAHID_ADB_PROXY_ERR_INTERFACE && absent)
+        opened.note = "ADB: turn USB debugging on";
+    else
+        opened.note = "ADB: the proxy could not start (code " + std::to_string(code) + ")";
     return opened;
 }
 
 void Daemon::install(Opened opened) {
-    // The list may have been rebuilt while the phone was being opened; what
-    // was opened then is undone.
-    const bool current = opened.generation == generation_ && opened.phone < phones_.size() &&
-                         phones_[opened.phone]->config.serial == opened.serial &&
-                         phones_[opened.phone]->link < 0;
+    const bool current = opened.generation == generation_ && opened.device < devices_.size() &&
+                         devices_[opened.device].config.serial == opened.serial &&
+                         devices_[opened.device].link < 0;
     if (!current) {
         if (opened.link >= 0)
             hub_.close(opened.link);
         return;
     }
-    Phone& phone = *phones_[opened.phone];
+    Device& device = devices_[opened.device];
+    const std::string name = one_line(label_of(device.config));
     if (opened.link < 0) {
-        phone.status = opened.note;
+        if (device.status != opened.note)
+            log_line(name + ": " + one_line(opened.note));
+        device.status = opened.note;
+        publish_status();
         return;
     }
-    phone.link = opened.link;
-    phone.serial = opened.serial;
-    phone.proxy = opened.proxy;
-    phone.link_options = opened.options;
-    phone.wants_proxy = opened.wants_proxy;
-    phone.status = opened.note;
-    phone.note = opened.note;
-    phone.session = std::make_unique<Session>(hub_.sink(phone.link));
-    phone.session->set_position_cell(phone.cell.get());
-    phone.ready_at = now() + settle_seconds;
-    relayout();
-    log_line(one_line(label_of(phone.config)) + " (" + one_line(phone.serial) +
-             "): " + (phone.layout_ok ? std::string("ready") : one_line(phone.status)));
-}
-
-void Daemon::drop(const size_t index, const std::string& why) {
-    Phone& phone = *phones_[index];
-    if (active_ == static_cast<int>(index))
-        leave();
-    // The phone is gone or stuck; there is nothing to write back to it.
-    close_phone(phone);
-    phone.status = why.empty() ? "disconnected" : "disconnected: " + why;
-    log_line(one_line(label_of(phone.config)) + ": " + one_line(phone.status));
-    relayout();
-}
-
-// What the phone itself is: its size, how it is held, and how far a count
-// moves its cursor. Only the values in its file are used; nothing is read
-// from the phone here. False, with what is missing in its status, when a
-// value is.
-bool Daemon::measure(Phone& phone) {
-    const DeviceConfig& device = phone.config;
-    std::string missing;
-    const auto lack = [&](const char* name) {
-        missing += (missing.empty() ? "" : ", ") + std::string(name);
-    };
-    if (view_width(device) < 2)
-        lack("width");
-    if (view_height(device) < 2)
-        lack("height");
-    const double gain = effective_gain(device);
-    if (gain <= 0.0)
-        lack("gain, or the real size with the measured travel, or the pointer speed and the density");
-    if (device.accel == AccelSetting::automatic)
-        lack("accel");
-    if (!missing.empty()) {
-        phone.status = "not set: " + missing +
-                       ". Enter them on the Screen tab, or measure the gain there";
-        return false;
-    }
-    phone.natural = {view_width(device), view_height(device)};
-    // A turned display swaps its width and height, and its touch axes are
-    // turned by the same amount (docs/MATH.md, "Orientation"). The raw size
-    // of the touchscreen stays the same, so its Node does not change.
-    const bool sideways = phone.turn == 90 || phone.turn == 270;
-    phone.rotation = device.rotation < 0 ? -1 : (device.rotation + phone.turn) % 360;
-    phone.view = sideways ? Size{phone.natural.h, phone.natural.w} : phone.natural;
-
-    // How far one count moves the phone's cursor (docs/MATH.md, "Gain"): the
-    // gain given is the one at low speed, and the only one with acceleration
-    // off.
-    phone.mode = device.accel == AccelSetting::on ? AccelMode::curve : AccelMode::exact;
-    const double curve_scale = gain / curve_gain(device.pointer_speed, 0.0);
-    phone.accel = AccelModel(phone.mode, device.pointer_speed, gain, gain, curve_scale, gain);
-    phone.gain = phone.accel.slow_gain();
-    return true;
-}
-
-bool Daemon::place_on_monitor(Phone& phone) {
-    const DeviceConfig& device = phone.config;
-    size_t monitor = 0;
-    if (!device.monitor.empty()) {
-        const auto found =
-            std::find_if(monitors_.begin(), monitors_.end(),
-                         [&](const Monitor& entry) { return entry.name == device.monitor; });
-        if (found == monitors_.end()) {
-            phone.status = "there is no monitor named " + device.monitor;
-            return false;
-        }
-        monitor = static_cast<size_t>(found - monitors_.begin());
-    }
-    if (monitors_.empty()) {
-        phone.status = "no monitor was found";
-        return false;
-    }
-    const Rect& rect = monitors_[monitor].rect;
-
-    PortalRequest request;
-    request.monitor = monitor;
-    request.side = device.side;
-    request.android_length = vertical(device.side) ? phone.view.h : phone.view.w;
-    // How much of the edge it covers: pixels, a ratio of the edge, or all of it.
-    const int edge = vertical(device.side) ? rect.h : rect.w;
-    request.anchor_length = edge_length_of(device, edge);
-    // The config counts from the start of the monitor's edge, so a monitor
-    // left of or above the origin needs no negative numbers.
-    request.centered = !edge_start_given(device);
-    request.anchor_start = (vertical(device.side) ? rect.y : rect.x) +
-                           (request.centered ? 0 : edge_start_of(device, edge));
-    request.corner_margin = device.corner_margin;
-    const std::string error = resolve_portal(monitors_, request, phone.portal);
-    if (!error.empty()) {
-        phone.status = error;
-        return false;
-    }
-    phone.has_pc = true;
-    return true;
-}
-
-// Beside another phone: the same arithmetic as beside a monitor, with that
-// phone's display in the monitor's place. `beside` keeps the span of the
-// parent's edge this phone covers, in the parent's pixels.
-bool Daemon::place_beside(Phone& phone, const Phone& parent) {
-    const DeviceConfig& device = phone.config;
-    const bool is_vertical = vertical(device.side);
-    const int parent_length = is_vertical ? parent.view.h : parent.view.w;
-    const int own_length = is_vertical ? phone.view.h : phone.view.w;
-    const int length = edge_length_of(device, parent_length);
-    if (length < 2) {
-        phone.status = "it is too short beside " + label_of(parent.config);
-        return false;
-    }
-    const int start = edge_start_given(device) ? edge_start_of(device, parent_length)
-                                               : (parent_length - length) / 2;
-    Portal& beside = phone.beside;
-    beside.monitor = 0;
-    beside.side = device.side;
-    beside.anchor = {start, start + length - 1};
-    beside.segment = {std::max(start, 0), std::min(start + length - 1, parent_length - 1)};
-    beside.android_length = own_length;
-    if (beside.segment.hi - beside.segment.lo < 1) {
-        phone.status = "it does not touch " + label_of(parent.config) + " there";
-        return false;
-    }
-    phone.has_pc = false;
-    return true;
-}
-
-void Daemon::set_motion(Phone& phone) {
-    const Motion wanted = motion_of(config_, phone.config);
-    MotionConfig& motion = phone.motion;
-    motion = {};
-    // The movement is sent as the backend reports it, times the sensitivity:
-    // the gain is not part of it (docs/MATH.md, "Sensitivity").
-    motion.scale_x = wanted.sensitivity;
-    motion.scale_y = wanted.sensitivity_y > 0.0 ? wanted.sensitivity_y : wanted.sensitivity;
-    motion.scroll_scale = wanted.scroll_sensitivity;
-    motion.always_corner = wanted.entry == EntryMode::corner;
-    motion.park = wanted.entry == EntryMode::parked;
-    motion.resync_width = wanted.resync_width;
-    motion.enter_push = wanted.enter_push;
-    motion.return_push = wanted.return_push;
-    motion.no_cross_while_button = wanted.no_cross_while_button;
-    motion.buttons = config_.mouse_buttons;
-}
-
-void Daemon::relayout() {
-    // Every session is configured again below, which forgets where its
-    // cursor is; none may have the input while that happens.
-    if (active_ >= 0)
-        leave();
-    for (const std::unique_ptr<Phone>& phone : phones_) {
-        phone->layout_ok = phone->has_pc = false;
-        phone->parent = -1;
-        phone->measured = phone->link >= 0 && phone->session != nullptr && measure(*phone);
-        if (phone->link >= 0)
-            phone->stage = Stage::error;
-    }
-    for (const std::unique_ptr<Phone>& phone : phones_) {
-        if (phone->measured && phone->config.beside.empty())
-            phone->layout_ok = place_on_monitor(*phone);
-    }
-    // A phone beside another is placed once that one is; a chain takes as
-    // many rounds as it is long.
-    for (bool progress = true; progress;) {
-        progress = false;
-        for (const std::unique_ptr<Phone>& phone : phones_) {
-            if (!phone->measured || phone->layout_ok || phone->config.beside.empty())
-                continue;
-            const size_t parent = find_device(config_, phone->config.beside);
-            if (parent >= phones_.size() || !phones_[parent]->layout_ok)
-                continue;
-            if (place_beside(*phone, *phones_[parent])) {
-                phone->parent = static_cast<int>(parent);
-                phone->layout_ok = true;
-                progress = true;
-            } else {
-                // Its status says why; it is not tried again this round.
-                phone->measured = false;
-            }
-        }
-    }
-    for (size_t index = 0; index < phones_.size(); ++index) {
-        Phone& phone = *phones_[index];
-        if (!phone.layout_ok) {
-            if (phone.measured && !phone.config.beside.empty())
-                phone.status =
-                    "it sits beside " + phone.config.beside + ", which is not connected and ready";
-            continue;
-        }
-        set_motion(phone);
-        std::vector<Neighbour> neighbours;
-        if (phone.parent >= 0) {
-            // Toward its parent: all of the part of its own edge that touches.
-            const Portal& map = phone.beside;
-            neighbours.push_back({opposite(phone.config.side),
-                                  {static_cast<int>(std::floor(map.to_android(map.segment.lo))),
-                                   static_cast<int>(std::ceil(map.to_android(map.segment.hi)))},
-                                  phone.parent});
-        }
-        for (size_t other = 0; other < phones_.size(); ++other) {
-            const Phone& child = *phones_[other];
-            if (child.layout_ok && child.parent == static_cast<int>(index))
-                neighbours.push_back(
-                    {child.config.side, child.beside.segment, static_cast<int>(other)});
-        }
-        phone.session->configure(phone.portal, phone.view, phone.motion, phone.accel,
-                                 std::move(neighbours), phone.has_pc);
-        const Touch touch = touch_of(config_, phone.config);
-        TouchSetup setup;
-        setup.enabled = touch.enabled && phone.link_options.touch;
-        setup.natural = touch_raw_size(phone.view, phone.rotation);
-        setup.rotation = phone.rotation;
-        setup.button = touch.button;
-        setup.swipe = touch.swipe;
-        setup.scroll = touch.scroll;
-        setup.scroll_pan = touch.scroll_pan;
-        setup.release_s = touch.release_ms / 1000.0;
-        setup.start_s = touch.start_ms / 1000.0;
-        setup.steps = touch.steps;
-        setup.total_s = touch.total_ms / 1000.0;
-        setup.restart = touch.restart;
-        phone.session->set_touch(setup);
-        phone.stage = Stage::ready;
-        phone.status.clear();
-        if (!phone.note.empty())
-            phone.status = phone.note;
-    }
-    apply_barriers();
+    device.link = opened.link;
+    device.proxy = opened.proxy;
+    device.status = opened.note;
+    device.ready_at = now() + settle_seconds;
+    log_line(name + ": connected" +
+             (opened.note.empty() ? "" : " (" + one_line(opened.note) + ")"));
     publish_status();
 }
 
-void Daemon::apply_barriers() {
+// ---- Switching ----
+
+std::string Daemon::enter(const size_t index) {
+    if (index >= devices_.size())
+        return "error=no such device";
+    Device& device = devices_[index];
+    if (active_ == static_cast<int>(index))
+        return "ok";
+    if (device.link < 0 || !hub_.alive(device.link))
+        return "error=" + label_of(device.config) + " is not connected";
+    if (now() < device.ready_at)
+        return "error=" + label_of(device.config) + " is still starting";
     if (capture_ == nullptr)
-        return;
-    std::vector<Barrier> barriers;
-    for (size_t index = 0; index < phones_.size(); ++index) {
-        const Phone& phone = *phones_[index];
-        if (!phone.layout_ok || !phone.has_pc)
-            continue;
-        barriers.push_back({static_cast<uint32_t>(index + 1), phone.portal.monitor,
-                            phone.portal.side, phone.portal.segment});
+        return "error=the keyboard and mouse cannot be taken: " + capture_error_;
+    if (active_ >= 0) {
+        release_remote();
+    } else if (!capture_->grab()) {
+        return "error=the system did not give up the keyboard and mouse";
     }
-    capture_error_ = capture_->set_barriers(barriers);
-}
-
-void Daemon::monitors_changed() {
-    if (active_ >= 0)
-        leave();
-    monitors_ = capture_->monitors();
-    relayout();
-}
-
-bool Daemon::edge_hit(const uint32_t barrier, const int t, const double push,
-                      const bool button_down) {
-    if (paused_ || pc_locked_ || active_ >= 0 || barrier == 0 || barrier > phones_.size())
-        return false;
-    Phone& phone = *phones_[barrier - 1];
-    const double time = now();
-    if (!phone.layout_ok || !hub_.alive(phone.link) || time < phone.ready_at)
-        return false;
-    if (!phone.session->edge_hit(t, push, button_down, time))
-        return false;
-    remember(barrier - 1);
-    // A backend that cannot see keys on the PC side has no idea what is held.
-    if (!capture_->sees_local_keys())
-        modifiers_ = 0;
-    return true;
+    active_ = static_cast<int>(index);
+    fraction_x_ = fraction_y_ = fraction_wheel_ = fraction_pan_ = 0.0;
+    log_line("input -> " + one_line(label_of(device.config)));
+    publish_status();
+    return "ok";
 }
 
 void Daemon::leave() {
     if (active_ < 0)
         return;
-    locked_ = false;
-    const Phone* phone = phones_[static_cast<size_t>(active_)].get();
+    release_remote();
     active_ = -1;
-    int t = phone->session->leave();
-    // A phone beside another has no edge on a monitor: the cursor comes
-    // back at the middle of the edge its chain starts from.
-    while (!phone->has_pc && phone->parent >= 0) {
-        phone = phones_[static_cast<size_t>(phone->parent)].get();
-        t = (phone->portal.segment.lo + phone->portal.segment.hi) / 2;
-    }
-    if (!phone->has_pc || phone->portal.monitor >= monitors_.size()) {
-        if (!monitors_.empty())
-            capture_->release(monitors_[0].rect.x + monitors_[0].rect.w / 2,
-                              monitors_[0].rect.y + monitors_[0].rect.h / 2);
-        return;
-    }
-    // One pixel in from the edge, so the cursor does not cross again at once.
-    const Rect& rect = monitors_[phone->portal.monitor].rect;
-    int x = t;
-    int y = t;
-    switch (phone->portal.side) {
-    case Side::left:
-        x = rect.x + 1;
-        break;
-    case Side::right:
-        x = rect.x + rect.w - 2;
-        break;
-    case Side::top:
-        y = rect.y + 1;
-        break;
-    case Side::bottom:
-        y = rect.y + rect.h - 2;
-        break;
-    }
-    capture_->release(x, y);
-}
-
-void Daemon::remember(const size_t phone) {
-    active_ = static_cast<int>(phone);
-    const std::string& serial = phones_[phone]->serial;
-    if (serial == last_used_)
-        return;
-    last_used_ = serial;
-    save_state("last_used", serial);
+    if (capture_ != nullptr)
+        capture_->release();
+    log_line("input -> this computer");
     publish_status();
 }
 
-void Daemon::hop(const size_t from, const size_t to) {
-    if (to >= phones_.size())
-        return;
-    Phone& here = *phones_[from];
-    Phone& there = *phones_[to];
-    // Not ready: its edge stays a wall.
-    if (!there.layout_ok || !hub_.alive(there.link))
-        return;
-    Side edge = Side::left;
-    double along = 0.0;
-    if (there.parent == static_cast<int>(from)) {
-        // Outward, to a phone that sits beside this one.
-        const double at = here.session->along(there.config.side);
-        along = there.beside.to_android(static_cast<int>(std::lround(at)));
-        edge = opposite(there.config.side);
-    } else if (here.parent == static_cast<int>(to)) {
-        // Back, to the phone this one sits beside.
-        const double at = here.session->along(opposite(here.config.side));
-        along = here.beside.to_pc(at);
-        edge = here.config.side;
-    } else {
-        return;
-    }
-    static_cast<void>(here.session->leave());
-    remember(to);
-    there.session->enter_at(edge, along, now());
-}
-
-void Daemon::motion(const double dx, const double dy) {
-    if (active_ < 0)
-        return;
-    Session& session = *phones_[static_cast<size_t>(active_)]->session;
-    if (!session.motion(dx, dy, now()))
-        return;
-    if (session.exit() == Session::to_pc)
-        leave();
-    else
-        hop(static_cast<size_t>(active_), static_cast<size_t>(session.exit()));
-}
-
-void Daemon::scroll(const double wheel, const double pan) {
-    if (active_ >= 0)
-        phones_[static_cast<size_t>(active_)]->session->scroll(wheel, pan);
-}
-
-void Daemon::button(unsigned button, const bool down) {
-    if (active_ < 0)
-        return;
-    if (button >= 1 && button <= config_.button_map.size())
-        button = config_.button_map[button - 1];
-    phones_[static_cast<size_t>(active_)]->session->button(button, down);
-}
-
-bool Daemon::hotkey(const HidKey key, const bool down) {
-    if (key.media)
-        return false;
-    const uint8_t modifier = modifier_bit(key.usage);
-    if (modifier != 0) {
-        modifiers_ = static_cast<uint8_t>(down ? modifiers_ | modifier : modifiers_ & ~modifier);
-        return false;
-    }
-    const auto pressed = [&](const Hotkey& hotkey) {
-        return hotkey.set() && hotkey.usage == key.usage && hotkey.modifiers == modifiers_;
-    };
-    // A media hotkey works wherever the input is. Its release is matched by
-    // the key alone: the modifiers are often let go first.
-    if (!down && held_media_usage_ != 0 && key.usage == held_media_key_) {
-        static_cast<void>(send_media(held_media_phone_, held_media_usage_, false));
-        held_media_usage_ = held_media_key_ = 0;
-        return true;
-    }
-    const size_t count = std::min(keys_.size(), phones_.size());
-    for (size_t index = 0; index < count; ++index) {
-        for (size_t each = 0; each < media_key_count; ++each) {
-            if (!pressed(keys_[index].media[each]))
-                continue;
-            if (down && held_media_usage_ == 0 &&
-                send_media(index, media_keys[each].usage, true)) {
-                held_media_key_ = key.usage;
-                held_media_usage_ = media_keys[each].usage;
-                held_media_phone_ = index;
-            }
-            return true;
-        }
-    }
-    // A device's switch key takes the input to it, from the PC or from
-    // another device, and back to the PC when it has the input.
-    for (size_t index = 0; index < count; ++index) {
-        if (!pressed(keys_[index].switch_key))
-            continue;
-        if (down) {
-            if (active_ == static_cast<int>(index))
-                leave();
-            else
-                static_cast<void>(enter_by_command(index));
-        }
-        return true;
-    }
-    // On the computer, any device's lock key keeps the input here: no edge
-    // takes it away until the key is pressed again.
-    if (active_ < 0) {
-        for (size_t index = 0; index < count; ++index) {
-            if (!pressed(keys_[index].lock))
-                continue;
-            if (down)
-                pc_locked_ = !pc_locked_;
-            return true;
-        }
-        return false;
-    }
-    // The lock and resync keys are those of the device that has the input.
+void Daemon::release_remote() {
     const int active = active_;
-    if (static_cast<size_t>(active) >= count)
-        return false;
-    const PhoneKeys& own = keys_[static_cast<size_t>(active)];
-    Session& session = *phones_[static_cast<size_t>(active)]->session;
-    if (pressed(own.lock)) {
-        if (down) {
-            locked_ = !locked_;
-            session.set_locked(locked_);
+    if (active < 0 || static_cast<size_t>(active) >= devices_.size() ||
+        devices_[static_cast<size_t>(active)].link < 0) {
+        sent_keys_.reset();
+        sent_buttons_ = 0;
+        sent_media_.clear();
+        return;
+    }
+    Sink& sink = hub_.sink(devices_[static_cast<size_t>(active)].link);
+    for (size_t usage = 0; usage < sent_keys_.size(); ++usage) {
+        if (sent_keys_[usage])
+            sink.key(static_cast<uint16_t>(usage), false);
+    }
+    for (unsigned button = 1; button <= 32; ++button) {
+        if ((sent_buttons_ & (1U << (button - 1))) != 0)
+            sink.button(button, false);
+    }
+    for (const uint16_t usage : sent_media_)
+        sink.media(usage, false);
+    sent_keys_.reset();
+    sent_buttons_ = 0;
+    sent_media_.clear();
+}
+
+bool Daemon::shortcut(const uint16_t usage, const bool down) {
+    if (!down) {
+        if (swallowed_ != 0 && usage == swallowed_) {
+            swallowed_ = 0;
+            return true;
         }
+        return false;
+    }
+    // The next press becomes a device's shortcut. Escape alone stops waiting.
+    if (learning_ >= 0) {
+        const size_t index = static_cast<size_t>(learning_);
+        learning_ = -1;
+        swallowed_ = usage;
+        if (usage == 0x29 && modifiers_ == 0) {
+            publish_status();
+            return true;
+        }
+        const std::string text = format_hotkey({modifiers_, usage});
+        const std::string answer =
+            index < devices_.size() ? set_device_key(index, "device", "switch_key", text) : "";
+        if (answer != "ok")
+            log_line("the shortcut was not saved: " + answer);
         return true;
     }
-    if (pressed(own.resync)) {
-        if (down)
-            session.resync();
+    for (size_t index = 0; index < devices_.size(); ++index) {
+        const Hotkey& hotkey = devices_[index].switch_key;
+        if (!hotkey.set() || hotkey.usage != usage || hotkey.modifiers != modifiers_)
+            continue;
+        swallowed_ = usage;
+        const std::string answer =
+            active_ == static_cast<int>(index) ? (leave(), std::string("ok")) : enter(index);
+        if (answer != "ok")
+            log_line(answer.substr(answer.find('=') + 1));
         return true;
     }
     return false;
 }
 
-size_t Daemon::phone_named(const std::string& name) const { return find_device(config_, name); }
-
-size_t Daemon::usual_phone() const {
-    const auto ready = [&](const size_t index) {
-        return index < phones_.size() && phones_[index]->layout_ok;
-    };
-    const size_t last = last_used_.empty() ? phones_.size() : find_device(config_, last_used_);
-    if (ready(last))
-        return last;
-    for (size_t index = 0; index < phones_.size(); ++index) {
-        if (ready(index))
-            return index;
-    }
-    return phones_.size();
-}
-
-bool Daemon::send_media(const size_t phone, const uint16_t usage, const bool down) {
-    if (phone >= phones_.size() || phones_[phone]->link < 0)
-        return false;
-    hub_.sink(phones_[phone]->link).media(usage, down);
-    return true;
-}
-
-size_t Daemon::media_phone() const {
-    size_t target = active_ >= 0 ? static_cast<size_t>(active_) : usual_phone();
-    for (size_t index = 0; target >= phones_.size() && index < phones_.size(); ++index) {
-        if (phones_[index]->link >= 0)
-            target = index;
-    }
-    return target;
-}
-
 void Daemon::key(const HidKey key, const bool down, const bool grabbed) {
-    // A hotkey's own key never reaches the phone.
-    if (hotkey(key, down) || !grabbed || active_ < 0)
+    if (!key.media && key.usage < keys_down_.size()) {
+        // Only changes count; a repeat is never a second press.
+        if (keys_down_[key.usage] == down)
+            return;
+        keys_down_[key.usage] = down;
+    }
+    const uint8_t modifier = key.media ? 0 : modifier_bit(key.usage);
+    if (modifier != 0) {
+        // Either side's Ctrl is Ctrl, while either is held.
+        const uint16_t other =
+            static_cast<uint16_t>(key.usage < 0xE4 ? key.usage + 4 : key.usage - 4);
+        const bool still = keys_down_[key.usage] || keys_down_[other];
+        modifiers_ = static_cast<uint8_t>(still ? modifiers_ | modifier : modifiers_ & ~modifier);
+    } else if (!key.media && shortcut(key.usage, down)) {
         return;
-    Session& session = *phones_[static_cast<size_t>(active_)]->session;
-    if (key.media)
-        session.media(key.usage, down);
-    else if (keyboard_of(config_, phones_[static_cast<size_t>(active_)]->config))
-        session.key(key.usage, down);
+    }
+    if (!grabbed || active_ < 0)
+        return;
+    const Device& device = devices_[static_cast<size_t>(active_)];
+    if (device.link < 0)
+        return;
+    Sink& sink = hub_.sink(device.link);
+    if (key.media) {
+        const auto at = std::find(sent_media_.begin(), sent_media_.end(), key.usage);
+        if (down && at == sent_media_.end())
+            sent_media_.push_back(key.usage);
+        else if (!down && at != sent_media_.end())
+            sent_media_.erase(at);
+        else
+            return;
+        sink.media(key.usage, down);
+        return;
+    }
+    if (key.usage >= sent_keys_.size() || sent_keys_[key.usage] == down)
+        return;
+    sent_keys_[key.usage] = down;
+    sink.key(key.usage, down);
+}
+
+void Daemon::button(const unsigned button, const bool down, const bool grabbed) {
+    // Buttons 1 to 3 are never a shortcut: they would make the mouse unusable.
+    if (button >= 4 && button <= 8 && shortcut(static_cast<uint16_t>(hotkey_button + button), down))
+        return;
+    if (!grabbed || active_ < 0 || button < 1 || button > mouse_buttons)
+        return;
+    const Device& device = devices_[static_cast<size_t>(active_)];
+    if (device.link < 0)
+        return;
+    const uint32_t bit = 1U << (button - 1);
+    if (((sent_buttons_ & bit) != 0) == down)
+        return;
+    sent_buttons_ = down ? sent_buttons_ | bit : sent_buttons_ & ~bit;
+    hub_.sink(device.link).button(button, down);
+}
+
+void Daemon::motion(const double dx, const double dy) {
+    if (active_ < 0)
+        return;
+    const Device& device = devices_[static_cast<size_t>(active_)];
+    if (device.link < 0)
+        return;
+    fraction_x_ += dx;
+    fraction_y_ += dy;
+    const double whole_x = std::trunc(fraction_x_);
+    const double whole_y = std::trunc(fraction_y_);
+    fraction_x_ -= whole_x;
+    fraction_y_ -= whole_y;
+    if (whole_x != 0.0 || whole_y != 0.0)
+        hub_.sink(device.link).move(static_cast<int32_t>(whole_x), static_cast<int32_t>(whole_y));
+}
+
+void Daemon::scroll(const double wheel, const double pan) {
+    if (active_ < 0)
+        return;
+    const Device& device = devices_[static_cast<size_t>(active_)];
+    if (device.link < 0)
+        return;
+    fraction_wheel_ += wheel;
+    fraction_pan_ += pan;
+    const double whole_wheel = std::trunc(fraction_wheel_);
+    const double whole_pan = std::trunc(fraction_pan_);
+    fraction_wheel_ -= whole_wheel;
+    fraction_pan_ -= whole_pan;
+    if (whole_wheel != 0.0 || whole_pan != 0.0)
+        hub_.sink(device.link)
+            .scroll(static_cast<int32_t>(whole_wheel), static_cast<int32_t>(whole_pan));
 }
 
 void Daemon::lost() {
     if (active_ < 0)
         return;
-    // The system already took the input back; only the phone needs tidying.
-    static_cast<void>(phones_[static_cast<size_t>(active_)]->session->leave());
-    locked_ = false;
+    // The system took the input back already; only the device is tidied.
+    release_remote();
     active_ = -1;
+    log_line("the system took the keyboard and mouse back");
+    publish_status();
 }
 
-std::string Daemon::enter_by_command(const size_t index) {
-    if (index >= phones_.size())
+// ---- Files ----
+
+std::string Daemon::set_device_key(const size_t index, const std::string& section,
+                                   const std::string& key, const std::string& value) {
+    if (index >= config_.devices.size())
         return "error=no such device";
-    Phone& phone = *phones_[index];
-    if (active_ == static_cast<int>(index))
-        return "ok";
-    if (!phone.layout_ok || !hub_.alive(phone.link))
-        return "error=the device is not ready";
-    locked_ = false;
-    pc_locked_ = false;
-    if (active_ >= 0) {
-        // From another device: the input is held already, and that
-        // device's cursor is put away.
-        static_cast<void>(phones_[static_cast<size_t>(active_)]->session->leave());
-    } else if (!capture_->grab()) {
-        return "error=this backend only crosses at the screen edge";
-    }
-    if (phone.has_pc) {
-        phone.session->enter((phone.portal.segment.lo + phone.portal.segment.hi) / 2, now());
-    } else {
-        // Through the edge it shares with the phone it sits beside.
-        const Portal& map = phone.beside;
-        phone.session->enter_at(opposite(phone.config.side),
-                                map.to_android((map.segment.lo + map.segment.hi) / 2), now());
-    }
-    remember(index);
-    // The modifiers of the hotkey that led here are still held, so their
-    // state is kept; the same hotkey then brings the input back.
-    return "ok";
+    // The file is changed one line at a time, so what the user wrote stays.
+    const std::string path = device_file_path(config_.devices[index].serial);
+    std::string text;
+    if (!read_file(path, text))
+        text = format_device(config_.devices[index]);
+    IniText ini(text);
+    ini.set(section, key, value);
+    DeviceConfig check;
+    if (const std::string problem = parse_device(ini.str(), check); !problem.empty())
+        return "error=" + problem;
+    // A file may leave the serial out: its name says it (as load_store reads it).
+    if (check.serial.empty())
+        check.serial = config_.devices[index].serial;
+    Config next = config_;
+    next.devices[index] = check;
+    if (const std::string problem = validate_config(next); !problem.empty())
+        return "error=" + problem;
+    if (!write_file(path, ini.str()))
+        return "error=" + path + " could not be written";
+    return reload();
 }
+
+std::string Daemon::add_command(const std::string& serial) {
+    const auto plugged = std::find_if(
+        new_.begin(), new_.end(), [&](const TargetInfo& info) { return info.serial == serial; });
+    if (plugged == new_.end())
+        return "error=no new device with that serial is plugged in";
+    DeviceConfig device;
+    device.serial = serial;
+    device.link = plugged->transport == Transport::mim ? LinkKind::mim : LinkKind::aoa;
+    if (device.link == LinkKind::mim)
+        device.mim.port = plugged->detail;
+    device.switch_key = free_switch_key(config_);
+    Config next = config_;
+    next.devices.push_back(device);
+    if (const std::string problem = validate_config(next); !problem.empty())
+        return "error=" + problem;
+    std::filesystem::create_directories(devices_dir());
+    if (!write_file(device_file_path(serial), format_device(device)))
+        return "error=the device's file could not be written";
+    log_line("added " + serial);
+    return reload();
+}
+
+std::string Daemon::forget_command(const std::string& name) {
+    const size_t index = find_device(config_, name);
+    if (index >= config_.devices.size())
+        return "error=no such device";
+    std::error_code error;
+    std::filesystem::remove(device_file_path(config_.devices[index].serial), error);
+    if (error)
+        return "error=" + error.message();
+    log_line("forgot " + config_.devices[index].serial);
+    return reload();
+}
+
+// ---- Status ----
 
 void Daemon::publish_status() {
-    if (capture_ == nullptr)
-        return;
-    auto view = std::make_shared<StatusView>();
     std::ostringstream out;
-    out << "backend=" << capture_->name() << "\n";
-    if (!last_used_.empty())
-        out << "last_used=" << one_line(last_used_) << "\n";
-    if (!config_error_.empty())
-        out << "config_error=" << one_line(config_error_) << "\n";
+    if (capture_ != nullptr)
+        out << "capture=" << capture_->name() << "\n";
     if (!capture_error_.empty())
         out << "capture_error=" << one_line(capture_error_) << "\n";
+    if (!hub_error_.empty())
+        out << "usb_error=" << one_line(hub_error_) << "\n";
+    if (!config_error_.empty())
+        out << "config_error=" << one_line(config_error_) << "\n";
+    if (!config_ignored_.empty())
+        out << "config_ignored=" << one_line(config_ignored_) << "\n";
     if (!scan_error_.empty())
         out << "scan_error=" << one_line(scan_error_) << "\n";
-    out << "local_hotkeys=" << (capture_->sees_local_keys() ? "yes" : "no") << "\n";
-    for (size_t index = 0; index < monitors_.size(); ++index) {
-        const Monitor& monitor = monitors_[index];
-        out << "monitor." << index + 1 << "=" << monitor.name << " " << monitor.rect.x << " "
-            << monitor.rect.y << " " << monitor.rect.w << " " << monitor.rect.h << " "
-            << monitor.width_mm << " " << monitor.height_mm << "\n";
-    }
-    // What is plugged in and has no file yet.
+    if (learning_ >= 0 && static_cast<size_t>(learning_) < devices_.size())
+        out << "learning=" << devices_[static_cast<size_t>(learning_)].config.serial << "\n";
+    out << "settings=" << one_line(settings_dir()) << "\n";
     for (const TargetInfo& info : new_) {
-        out << "new." << one_line(info.serial) << "=" << one_line(info.product) << "\n";
-        out << "new_link." << one_line(info.serial) << "="
+        out << "new." << info.serial << "=" << one_line(info.product) << "\n";
+        out << "new_link." << info.serial << "="
             << (info.transport == Transport::mim ? "mim" : "aoa") << "\n";
     }
-    view->head = out.str();
-
-    for (const std::unique_ptr<Phone>& phone : phones_) {
-        PhoneView entry;
-        entry.serial = phone->config.serial;
-        entry.link = phone->link;
-        entry.placed = phone->layout_ok && phone->link >= 0;
-        entry.cell = phone->cell;
-        entry.touch_on = touch_of(config_, phone->config).enabled;
-        // A profile no device has taken yet has no serial to be listed by.
-        if (!entry.serial.empty()) {
-            std::ostringstream lines;
-            const std::string prefix = "device." + one_line(entry.serial) + ".";
-            const char* stage = phone->stage == Stage::ready    ? "ready"
-                                : phone->stage == Stage::absent ? "absent"
-                                                                : "error";
-            lines << prefix << "name=" << one_line(label_of(phone->config)) << "\n";
-            lines << prefix << "state=" << stage << "\n";
-            lines << prefix << "link="
-                  << (phone->config.link == LinkKind::mim   ? "mim"
-                      : phone->config.link == LinkKind::aoa ? "aoa"
-                                                            : "")
-                  << "\n";
-            lines << prefix << "wanted=" << (wanted_.count(entry.serial) != 0 ? "yes" : "no")
-                  << "\n";
-            lines << prefix << "plugged=" << (plugged_.count(entry.serial) != 0 ? "yes" : "no")
-                  << "\n";
-            lines << prefix << "touch=" << touch_state(config_, phone->config) << "\n";
-            if (phone->config.link == LinkKind::mim) {
-                if (phone->config.clone) {
-                    lines << prefix << "clone=" << one_line(phone->config.clone->source) << "\n";
-                    const auto& notes = phone->config.clone->device.notes;
-                    std::string joined;
-                    for (const std::string& note : notes)
-                        joined += (joined.empty() ? "" : " | ") + note;
-                    lines << prefix << "clone_notes=" << one_line(joined) << "\n";
-                }
-            }
-            if (!phone->status.empty())
-                lines << prefix << "status=" << one_line(phone->status) << "\n";
-            if (phone->link >= 0) {
-                lines << prefix << "serial=" << one_line(phone->serial) << "\n";
-                lines << prefix << "proxy=" << (phone->proxy ? std::to_string(phone->port) : "off")
-                      << "\n";
-                if (phone->natural.w > 0) {
-                    lines << prefix << "size=" << phone->view.w << "x" << phone->view.h << "\n";
-                    lines << prefix << "turn=" << phone->turn << "\n";
-                }
-                if (phone->rotation >= 0)
-                    lines << prefix << "rotation=" << phone->rotation << "\n";
-                if (phone->layout_ok) {
-                    lines << prefix << "mode=" << mode_name(phone->mode) << "\n";
-                    lines << prefix << "gain=" << phone->gain << "\n";
-                    if (phone->has_pc) {
-                        lines << prefix << "segment=" << monitors_[phone->portal.monitor].name
-                              << " " << side_text(phone->portal.side) << " "
-                              << phone->portal.segment.lo << " " << phone->portal.segment.hi << " "
-                              << phone->portal.anchor.lo << " " << phone->portal.anchor.hi << "\n";
-                    } else {
-                        lines << prefix << "beside=" << one_line(phone->config.beside) << " "
-                              << side_text(phone->config.side) << " " << phone->beside.segment.lo
-                              << " " << phone->beside.segment.hi << " " << phone->beside.anchor.lo
-                              << " " << phone->beside.anchor.hi << "\n";
-                    }
-                }
-            }
-            entry.lines = lines.str();
-        }
-        view->phones.push_back(std::move(entry));
+    const int active = active_;
+    for (size_t index = 0; index < devices_.size(); ++index) {
+        const Device& device = devices_[index];
+        if (device.config.serial.empty())
+            continue;
+        const std::string prefix = "device." + device.config.serial + ".";
+        out << prefix << "name=" << one_line(label_of(device.config)) << "\n";
+        out << prefix << "link="
+            << (device.config.link == LinkKind::mim   ? "mim"
+                : device.config.link == LinkKind::aoa ? "aoa"
+                                                      : "")
+            << "\n";
+        out << prefix << "enabled=" << (device.config.enabled ? "yes" : "no") << "\n";
+        out << prefix << "state="
+            << (active == static_cast<int>(index) ? "active"
+                : device.link >= 0                ? "connected"
+                : !device.config.enabled          ? "off"
+                                                  : "absent")
+            << "\n";
+        out << prefix << "switch_key=" << device.config.switch_key << "\n";
+        if (!device.status.empty())
+            out << prefix << "status=" << one_line(device.status) << "\n";
+        if (device.proxy)
+            out << prefix << "adb=127.0.0.1:" << device.adb_port << "\n";
     }
     const std::lock_guard<std::mutex> lock(view_mutex_);
-    view_ = std::move(view);
+    view_ = out.str();
 }
 
-// The status, from the last published view and what the links count since.
-// Called from any thread.
 std::string Daemon::render_status() {
-    std::shared_ptr<const StatusView> view;
+    std::string view;
     {
         const std::lock_guard<std::mutex> lock(view_mutex_);
         view = view_;
     }
-    if (view == nullptr)
-        return "state=starting\n";
-    std::ostringstream out;
-    out << "protocol=3\n";
     const int active = active_.load();
-    out << "state=" << (active >= 0 ? "android" : paused_.load() ? "paused" : "pc") << "\n";
-    if (active >= 0 && static_cast<size_t>(active) < view->phones.size())
-        out << "active=" << one_line(view->phones[static_cast<size_t>(active)].serial) << "\n";
-    out << view->head;
-    out << "pc_locked=" << (pc_locked_.load() ? "yes" : "no") << "\n";
-    const PhoneView* const held =
-        locked_.load() && active >= 0 && static_cast<size_t>(active) < view->phones.size()
-            ? &view->phones[static_cast<size_t>(active)]
-            : nullptr;
-    for (const PhoneView& phone : view->phones) {
-        if (phone.serial.empty())
-            continue;
-        const std::string prefix = "device." + one_line(phone.serial) + ".";
-        out << phone.lines;
-        if (phone.link < 0)
-            continue;
-        const LinkStats stats = hub_.stats(phone.link);
-        out << prefix << "locked=" << (&phone == held ? "yes" : "no") << "\n";
-        out << prefix << "reports=" << stats.reports << "\n";
-        out << prefix << "merged=" << stats.merged << "\n";
-        out << prefix << "depth=" << stats.depth << "\n";
-        out << prefix << "realtime=" << (stats.realtime ? "yes" : "no") << "\n";
-        out << prefix << "samples=" << stats.samples << "\n";
-        out << prefix << "queue_us=" << stats.queue_p50 << " " << stats.queue_p99 << " "
-            << stats.queue_max << "\n";
-        out << prefix << "total_us=" << stats.total_p50 << " " << stats.total_p99 << " "
-            << stats.total_max << "\n";
-        if (phone.placed && phone.cell != nullptr) {
-            const PositionCell::Value at = phone.cell->load();
-            out << prefix << "position=" << at.x_lo << " " << at.x_hi << " " << at.y_lo << " "
-                << at.y_hi << "\n";
-            if (phone.touch_on)
-                out << prefix << "touch_error=" << (at.x_hi - at.x_lo) << " " << (at.y_hi - at.y_lo)
-                    << "\n";
-        }
-    }
-    return out.str();
+    std::string head = "protocol=4\nstate=";
+    head += active >= 0 ? "device\n" : "pc\n";
+    return head + view;
 }
 
 std::string Daemon::command(const std::string& line) {
     std::istringstream words(line);
     std::string verb;
     words >> verb;
-    std::string answer = "error=unknown command";
-
-    // The control endpoint opens before the capture backend is up (asking
-    // for permission can take a while); nothing below may touch it yet.
-    if (!ready_.load(std::memory_order_acquire) && verb != "quit") {
-        if (verb != "status")
-            return "error=the daemon is still starting";
-        const std::lock_guard<std::mutex> lock(state_mutex_);
-        return start_error_.empty()
-                   ? "state=starting\n"
-                   : "state=starting\ncapture_error=" + one_line(start_error_) + "\n";
-    }
-
     if (verb == "quit") {
         quit();
         return "ok";
     }
-    if (verb == "buttons") {
-        // Reads sysfs; no need to bother the capture thread.
-        const unsigned buttons = count_mouse_buttons();
-        return buttons != 0 ? "buttons=" + std::to_string(buttons)
-                            : std::string("error=no mouse could be examined");
-    }
-
-    // Answered from what the capture thread last published: asking it would
-    // hold the input up while the answer is written.
     if (verb == "status")
         return render_status();
 
-    on_capture([&] {
-        // The capture ended after this command was let through.
-        if (capture_ == nullptr) {
-            answer = "error=the daemon is still starting";
-            return;
-        }
-        if (verb == "release") {
+    std::string answer = "error=unknown command";
+    const std::string rest = rest_of(words);
+    on_main([&] {
+        if (verb == "switch") {
+            const size_t index = find_device(config_, rest);
+            answer =
+                active_ == static_cast<int>(index) ? (leave(), std::string("ok")) : enter(index);
+        } else if (verb == "pc") {
             leave();
             answer = "ok";
-        } else if (verb == "enter") {
-            // A name may hold spaces: it is the rest of the line. None means
-            // the device that had the input last.
-            const std::string name = rest_of(words);
-            answer = enter_by_command(name.empty() ? usual_phone() : phone_named(name));
-        } else if (verb == "pause" || verb == "resume") {
-            paused_ = verb == "pause";
-            if (paused_)
-                leave();
-            answer = "ok";
-        } else if (verb == "lock" || verb == "unlock") {
-            // For a desktop shortcut where the backend cannot see the keyboard
-            // itself. Locks what has the input: the device, or the computer.
-            const bool on = verb == "lock";
-            if (active_ >= 0 && static_cast<size_t>(active_) < phones_.size()) {
-                locked_ = on;
-                phones_[static_cast<size_t>(active_)]->session->set_locked(on);
+        } else if (verb == "learn") {
+            const size_t index = find_device(config_, rest);
+            if (rest == "cancel") {
+                learning_ = -1;
+                answer = "ok";
+            } else if (index >= devices_.size()) {
+                answer = "error=no such device";
+            } else if (capture_ == nullptr) {
+                answer = "error=the keyboard cannot be watched: " + capture_error_;
             } else {
-                pc_locked_ = on;
+                learning_ = static_cast<int>(index);
+                answer = "ok";
             }
-            answer = "ok";
-        } else if (verb == "rotate") {
-            answer = rotate_command(words);
-        } else if (verb == "resync") {
-            for (const std::unique_ptr<Phone>& phone : phones_) {
-                if (phone->session != nullptr)
-                    phone->session->resync();
-            }
-            answer = "ok";
-        } else if (verb == "media") {
-            answer = media_command(words);
-        } else if (verb == "probe") {
-            answer = probe_command(words);
-        } else if (verb == "reports") {
-            // What the last reports to a connected device carried, one line
-            // each. Asking switches the recording on for a few seconds.
-            const size_t index = phone_named(rest_of(words));
-            if (index >= phones_.size() || phones_[index]->link < 0) {
-                answer = "error=that device is not connected";
+            publish_status();
+        } else if (verb == "key" || verb == "enable") {
+            // "key NAME COMBO" (COMBO "none" clears it), "enable NAME on|off".
+            std::string name;
+            std::string value;
+            if (!split_last(rest, name, value)) {
+                answer = verb == "key" ? "error=key NAME COMBO|none" : "error=enable NAME on|off";
             } else {
-                answer = "ok\n";
-                for (const std::string& line : hub_.trace(phones_[index]->link))
-                    answer += line + "\n";
+                const size_t index = find_device(config_, name);
+                if (verb == "key")
+                    answer =
+                        set_device_key(index, "device", "switch_key", value == "none" ? "" : value);
+                else
+                    answer = set_device_key(index, "device", "enabled",
+                                            value == "on" ? "true" : "false");
             }
-        } else if (verb == "connect") {
-            answer = connect_command(words);
-        } else if (verb == "disconnect") {
-            answer = disconnect_command(words);
+        } else if (verb == "add") {
+            answer = add_command(rest);
         } else if (verb == "forget") {
-            answer = forget_command(words);
+            answer = forget_command(rest);
         } else if (verb == "rescan") {
-            // Asked for by the user: the serial ports are searched for boards too.
-            probe_boards_.store(true);
-            request_scan();
+            request_scan(true, true);
             answer = "ok";
         } else if (verb == "reload") {
-            if (active_ >= 0)
-                leave();
-            answer = reload_files();
+            answer = reload();
         }
     });
-    // What these commands change is seen by the next status: the phone they
-    // free or take shows as new or as known once it has been scanned for.
-    if (answer == "ok" &&
-        (verb == "rescan" || verb == "connect" || verb == "forget" ||
-         verb == "reload"))
+    // What these change is seen by the next status once a scan has run.
+    if (answer == "ok" && (verb == "rescan" || verb == "add" || verb == "reload" ||
+                           verb == "enable" || verb == "forget"))
         wait_scanned();
     return answer;
 }

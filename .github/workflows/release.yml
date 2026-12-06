@@ -80,15 +80,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y ninja-build pkg-config \
-            meson python3-attr python3-jinja2 curl bzip2 \
-            libwayland-dev libwayland-bin libdbus-1-dev \
-            libxcb1-dev libxcb-xfixes0-dev libxcb-xinput-dev libxcb-randr0-dev \
+            libwayland-dev libwayland-bin \
             libxkbcommon-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev \
             libxi-dev libxext-dev libgl1-mesa-dev
-
-      - name: Build libei
-        if: matrix.platform == 'linux'
-        run: .github/scripts/build-libei.sh
 
       - name: Download libaoahid release asset
         shell: bash
@@ -203,8 +197,6 @@ jobs:
             cp -a "$AOAHID_PREFIX"/lib/libaoahid*.dylib "$AOAHID_PREFIX"/lib/libusb*.dylib "$MIMUSB_PREFIX"/lib/libmimusb*.dylib "$stage/bin/"
           else
             cp -a "$AOAHID_PREFIX"/lib/libaoahid.so* "$AOAHID_PREFIX"/lib/libusb-1.0.so* "$MIMUSB_PREFIX"/lib/libmimusb.so* "$stage/bin/"
-            # libei is not packaged on the older systems, so it travels with the programs.
-            cp -a "$LIBEI_PREFIX"/lib/libei.so* "$stage/bin/"
           fi
           mkdir -p "$stage/licenses"
           cp README.md CHANGELOG.md LICENSE "$stage/"
@@ -212,9 +204,6 @@ jobs:
           cp third_party/licenses/* "$stage/licenses/"
           cp -R "$AOAHID_PREFIX"/share/doc/libaoahid "$stage/licenses/libaoahid" 2> /dev/null || true
           cp -R "$MIMUSB_PREFIX"/share/doc/libmimusb "$stage/licenses/libmimusb" 2> /dev/null || true
-          if [ "${{ matrix.platform }}" = "linux" ]; then
-            install -D "$LIBEI_PREFIX/share/doc/libei/COPYING" "$stage/licenses/libei/COPYING"
-          fi
           if [ "${{ matrix.platform }}" = "windows" ]; then
             7z a -tzip "$stage.zip" "$stage" > /dev/null
           else

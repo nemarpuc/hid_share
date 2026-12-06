@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **Breaking:** no screen edges any more. The input moves only by a device's shortcut or its button in the window. Gone with them: placement, screen size, calibration, motion and acceleration settings, touch, the `x11`, `portal` and `layer_shell` backends (and with them Wayland, XCB, D-Bus and libei), clone mode and most of the window.
+- One keyboard backend per system, chosen for games: `evdev` on Linux (the `input` group), Raw Input plus low-level hooks on Windows, an event tap on macOS. Shortcuts are seen whatever window has the focus.
+- Zero setup: a device file needs only what differs from the defaults (a board announces `hid_share`, 1209:0001, at the fastest baud). **Add** gives a new device the next free `ctrl+alt+N`. **Set** records a shortcut by pressing it; mouse buttons 4 to 8 can be one.
+- The daemon stays up: closing the window no longer stops it, a missing permission or USB error no longer ends it (it says what to do and tries again), a second start exits quietly. New **Start the daemon at login** (XDG autostart, the Run key, a LaunchAgent).
+- Keys of an older file that this version does not use are skipped and named instead of refusing the file.
+- New end-to-end test `hid_share.daemon` (simulated board and a stand-in keyboard backend).
+
 ## 0.8.1 - 2026-11-15
 
 - **Breaking:** builds against libaoahid 0.2.1 and libmimusb 0.7.3 (libmimusb is the renamed libmimhid); libmimhid 0.2 is no longer supported. The CI and release pins name the new archives with their SHA-256. A board must run the libmimusb 0.7 firmware; the board list says when a board needs a flash.

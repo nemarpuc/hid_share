@@ -1,16 +1,25 @@
 // SPDX-License-Identifier: MIT
 //
-// The Windows backend: low-level mouse and keyboard hooks watch the screen
-// edge and, while the input is on the phone, swallow every event. With the
-// cursor parked, the position a swallowed move would have reached gives the
-// movement. See docs/PLATFORMS.md.
+// The Windows backend. While the computer has the input, Raw Input (registered
+// with RIDEV_INPUTSINK, so it arrives whatever window has the focus, a game
+// included) only watches for shortcuts; nothing is hooked and nothing is slowed.
+// While a device has it, low-level hooks swallow every event: the cursor stays
+// where it was and the movement is read from where each swallowed move would
+// have taken it. The hooks are installed afresh on every switch, so one that
+// Windows removed (LowLevelHooksTimeout) is back the next time.
+//
+// Windows does not let a program see or block the input of a program that runs
+// with higher rights (User Interface Privilege Isolation): for a game started as
+// administrator, start hid_share as administrator too.
 #include "capture.hpp"
 
 #include <windows.h>
 
-#include <algorithm>
+#include <array>
 #include <atomic>
+#include <bitset>
 #include <mutex>
+#include <vector>
 
 namespace hids {
 namespace {
@@ -19,7 +28,7 @@ constexpr UINT task_message = WM_APP + 1;
 
 // A PS/2 set-1 scan code to the Linux key code the key map takes. The plain
 // codes are the same numbers; the E0-prefixed ones are listed.
-unsigned linux_code(const DWORD scan, const bool extended, const DWORD vk) noexcept {
+unsigned linux_code(const unsigned scan, const bool extended, const unsigned vk) noexcept {
     // Pause shares scan code 0x45 with Num Lock.
     if (vk == VK_PAUSE)
         return 119;
@@ -100,73 +109,67 @@ unsigned linux_code(const DWORD scan, const bool extended, const DWORD vk) noexc
 class WindowsCapture final : public Capture {
   public:
     ~WindowsCapture() override {
-        if (mouse_hook_ != nullptr)
-            UnhookWindowsHookEx(mouse_hook_);
-        if (keyboard_hook_ != nullptr)
-            UnhookWindowsHookEx(keyboard_hook_);
+        unhook();
         if (window_ != nullptr)
             DestroyWindow(window_);
         instance_ = nullptr;
     }
 
     const char* name() const noexcept override { return "windows"; }
-    bool sees_local_keys() const noexcept override { return true; }
 
-    std::string start(CaptureHandler& handler, const CaptureEnv&) override {
+    std::string start(CaptureHandler& handler) override {
         handler_ = &handler;
         instance_ = this;
         thread_ = GetCurrentThreadId();
-        // Coordinates in real pixels on every monitor.
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-
-        // A hidden window, only to hear about display changes.
-        WNDCLASSA window_class{};
-        window_class.lpfnWndProc = window_proc;
-        window_class.hInstance = GetModuleHandleA(nullptr);
-        window_class.lpszClassName = "hid_share";
-        RegisterClassA(&window_class);
-        window_ = CreateWindowExA(0, "hid_share", "hid_share", WS_OVERLAPPED, 0, 0, 0, 0,
-                                  nullptr, nullptr, window_class.hInstance, nullptr);
-
-        // The hooks are called on this thread, from its message loop.
-        mouse_hook_ = SetWindowsHookExA(WH_MOUSE_LL, mouse_proc, window_class.hInstance, 0);
-        keyboard_hook_ =
-            SetWindowsHookExA(WH_KEYBOARD_LL, keyboard_proc, window_class.hInstance, 0);
-        if (mouse_hook_ == nullptr || keyboard_hook_ == nullptr)
-            return "the input hooks could not be installed";
+        // The hooks run on this thread: it must never wait behind a game.
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         // Make the thread's message queue exist before anyone posts to it.
         MSG message;
         PeekMessageA(&message, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
-        return {};
-    }
 
-    std::vector<Monitor> monitors() override {
-        std::vector<Monitor> result;
-        EnumDisplayMonitors(nullptr, nullptr, monitor_proc, reinterpret_cast<LPARAM>(&result));
-        zones_.clear();
-        for (const Monitor& monitor : result)
-            zones_.push_back(monitor.rect);
-        return result;
-    }
-
-    std::string set_barriers(const std::vector<Barrier>& barriers) override {
-        barriers_ = barriers;
+        WNDCLASSA window_class{};
+        window_class.lpfnWndProc = window_proc;
+        window_class.hInstance = GetModuleHandleA(nullptr);
+        window_class.lpszClassName = "hid_share_input";
+        RegisterClassA(&window_class);
+        window_ = CreateWindowExA(0, window_class.lpszClassName, "hid_share", 0, 0, 0, 0, 0,
+                                  HWND_MESSAGE, nullptr, window_class.hInstance, nullptr);
+        if (window_ == nullptr)
+            return "the input window could not be created";
+        RAWINPUTDEVICE devices[2]{};
+        devices[0] = {0x01, 0x06, RIDEV_INPUTSINK, window_}; // keyboard
+        devices[1] = {0x01, 0x02, RIDEV_INPUTSINK, window_}; // mouse
+        if (!RegisterRawInputDevices(devices, 2, sizeof(RAWINPUTDEVICE)))
+            return "Raw Input could not be registered";
         return {};
     }
 
     bool grab() override {
-        if (!grabbed_) {
-            GetCursorPos(&parked_);
-            grabbed_ = true;
+        if (grabbed_)
+            return true;
+        // A key or button held now was pressed on the computer: its release
+        // goes to the computer too, or it would stay held there.
+        pass_keys_ = held_keys_;
+        pass_buttons_ = held_buttons_;
+        // The cursor waits in the middle of the primary screen, so a move is
+        // never cut short by a screen edge; it goes back where it was after.
+        GetCursorPos(&before_);
+        parked_ = {GetSystemMetrics(SM_CXSCREEN) / 2, GetSystemMetrics(SM_CYSCREEN) / 2};
+        SetCursorPos(parked_.x, parked_.y);
+        if (!hook()) {
+            SetCursorPos(before_.x, before_.y);
+            return false;
         }
+        grabbed_ = true;
         return true;
     }
 
-    void release(const int x, const int y) override {
+    void release() override {
         if (!grabbed_)
             return;
         grabbed_ = false;
-        SetCursorPos(x, y);
+        unhook();
+        SetCursorPos(before_.x, before_.y);
     }
 
     void run() override {
@@ -198,144 +201,150 @@ class WindowsCapture final : public Capture {
     }
 
   private:
-    static BOOL CALLBACK monitor_proc(HMONITOR handle, HDC, LPRECT, const LPARAM data) {
-        auto* list = reinterpret_cast<std::vector<Monitor>*>(data);
-        MONITORINFOEXA info{};
-        info.cbSize = sizeof(info);
-        if (!GetMonitorInfoA(handle, &info))
-            return TRUE;
-        Monitor monitor;
-        monitor.name = info.szDevice;
-        monitor.rect = {info.rcMonitor.left, info.rcMonitor.top,
-                        info.rcMonitor.right - info.rcMonitor.left,
-                        info.rcMonitor.bottom - info.rcMonitor.top};
-        // What the display driver reports; zero when it does not know.
-        if (const HDC dc = CreateDCA(info.szDevice, nullptr, nullptr, nullptr)) {
-            monitor.width_mm = GetDeviceCaps(dc, HORZSIZE);
-            monitor.height_mm = GetDeviceCaps(dc, VERTSIZE);
-            DeleteDC(dc);
+    bool hook() {
+        unhook();
+        const HINSTANCE module = GetModuleHandleA(nullptr);
+        mouse_hook_ = SetWindowsHookExA(WH_MOUSE_LL, mouse_proc, module, 0);
+        keyboard_hook_ = SetWindowsHookExA(WH_KEYBOARD_LL, keyboard_proc, module, 0);
+        if (mouse_hook_ != nullptr && keyboard_hook_ != nullptr)
+            return true;
+        unhook();
+        return false;
+    }
+
+    void unhook() {
+        if (mouse_hook_ != nullptr)
+            UnhookWindowsHookEx(mouse_hook_);
+        if (keyboard_hook_ != nullptr)
+            UnhookWindowsHookEx(keyboard_hook_);
+        mouse_hook_ = keyboard_hook_ = nullptr;
+    }
+
+    // A key seen by Raw Input or a hook. Repeats are dropped: only changes count.
+    void on_key_code(const unsigned code, const bool down, const bool grabbed) {
+        if (code == 0 || code >= held_keys_.size() || held_keys_[code] == down)
+            return;
+        held_keys_[code] = down;
+        HidKey key;
+        if (evdev_to_hid(code, key))
+            handler_->key(key, down, grabbed);
+    }
+
+    void on_button(const unsigned button, const bool down, const bool grabbed) {
+        if (button == 0 || button >= held_buttons_.size() || held_buttons_[button] == down)
+            return;
+        if (!grabbed && grabbed_)
+            static_cast<void>(hook());
+        held_buttons_[button] = down;
+        handler_->button(button, down, grabbed);
+    }
+
+    void on_raw(const HRAWINPUT handle) {
+        RAWINPUT input{};
+        UINT size = sizeof(input);
+        if (GetRawInputData(handle, RID_INPUT, &input, &size, sizeof(RAWINPUTHEADER)) ==
+            static_cast<UINT>(-1))
+            return;
+        // While a device has the input the hooks swallow every event before Raw
+        // Input sees it, and report it themselves. An event that still arrives
+        // here (other than a release let through to the computer, which the hook
+        // has counted already) means Windows removed a hook that took too long
+        // (LowLevelHooksTimeout): the hooks are put back, and the event is seen
+        // as the computer's, so a shortcut still works.
+        if (input.header.dwType == RIM_TYPEKEYBOARD) {
+            const RAWKEYBOARD& key = input.data.keyboard;
+            const bool down = (key.Flags & RI_KEY_BREAK) == 0;
+            const unsigned code = linux_code(key.MakeCode, (key.Flags & RI_KEY_E0) != 0, key.VKey);
+            if (grabbed_ && code != 0 && code < held_keys_.size() && held_keys_[code] != down)
+                static_cast<void>(hook());
+            on_key_code(code, down, false);
+        } else if (input.header.dwType == RIM_TYPEMOUSE) {
+            const USHORT flags = input.data.mouse.usButtonFlags;
+            static constexpr std::array<std::pair<USHORT, USHORT>, 5> pairs = {
+                std::pair<USHORT, USHORT>{RI_MOUSE_BUTTON_1_DOWN, RI_MOUSE_BUTTON_1_UP},
+                {RI_MOUSE_BUTTON_2_DOWN, RI_MOUSE_BUTTON_2_UP},
+                {RI_MOUSE_BUTTON_3_DOWN, RI_MOUSE_BUTTON_3_UP},
+                {RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP},
+                {RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP}};
+            // Raw Input numbers left, right, middle; HID does the same.
+            for (size_t index = 0; index < pairs.size(); ++index) {
+                if ((flags & pairs[index].first) != 0)
+                    on_button(static_cast<unsigned>(index + 1), true, false);
+                if ((flags & pairs[index].second) != 0)
+                    on_button(static_cast<unsigned>(index + 1), false, false);
+            }
         }
-        list->push_back(std::move(monitor));
-        return TRUE;
     }
 
     static LRESULT CALLBACK window_proc(const HWND window, const UINT message, const WPARAM wparam,
                                         const LPARAM lparam) {
-        if (message == WM_DISPLAYCHANGE && instance_ != nullptr)
-            instance_->handler_->monitors_changed();
+        if (message == WM_INPUT && instance_ != nullptr)
+            instance_->on_raw(reinterpret_cast<HRAWINPUT>(lparam));
         return DefWindowProcA(window, message, wparam, lparam);
-    }
-
-    static bool any_button_down() noexcept {
-        return (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
-               (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0 ||
-               (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
     }
 
     // True when the event was taken and must not reach Windows.
     bool on_mouse(const WPARAM message, const MSLLHOOKSTRUCT& info) {
-        // What another program injected (this one's own SetCursorPos
-        // included) is never sent to the phone. While the input is on the
-        // phone it is swallowed too, so the parked cursor stays put.
-        if ((info.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0)
-            return grabbed_;
-        if (!grabbed_) {
-            if (message != WM_MOUSEMOVE)
-                return false;
-            // info.pt is where the cursor would go, before Windows keeps it
-            // on the desktop; past the edge means a push against it.
-            for (const Barrier& barrier : barriers_) {
-                if (barrier.monitor >= zones_.size())
-                    continue;
-                const Rect& zone = zones_[barrier.monitor];
-                int push = 0;
-                int along = 0;
-                switch (barrier.side) {
-                case Side::left:
-                    push = zone.x - info.pt.x + 1;
-                    along = info.pt.y;
-                    break;
-                case Side::right:
-                    push = info.pt.x - (zone.x + zone.w - 1) + 1;
-                    along = info.pt.y;
-                    break;
-                case Side::top:
-                    push = zone.y - info.pt.y + 1;
-                    along = info.pt.x;
-                    break;
-                case Side::bottom:
-                    push = info.pt.y - (zone.y + zone.h - 1) + 1;
-                    along = info.pt.x;
-                    break;
-                }
-                if (push <= 0 || along < barrier.span.lo || along > barrier.span.hi)
-                    continue;
-                if (!handler_->edge_hit(barrier.id, along, push, any_button_down()))
-                    continue;
-                // Park the cursor two pixels in, clear of the taskbar and
-                // other things that react to the very edge.
-                POINT park{info.pt.x, info.pt.y};
-                park.x = std::clamp<LONG>(park.x, zone.x + 2, zone.x + zone.w - 3);
-                park.y = std::clamp<LONG>(park.y, zone.y + 2, zone.y + zone.h - 3);
-                SetCursorPos(park.x, park.y);
-                parked_ = park;
-                grabbed_ = true;
-                return true;
-            }
+        if (!grabbed_)
             return false;
-        }
-
+        // What another program injected (this one's SetCursorPos included) is
+        // swallowed, never sent: the parked cursor stays put.
+        if ((info.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0)
+            return true;
+        const auto press = [&](const unsigned button, const bool down) {
+            // The release of a button held before the switch belongs to the computer.
+            if (!down && button < pass_buttons_.size() && pass_buttons_[button]) {
+                pass_buttons_[button] = false;
+                held_buttons_[button] = false;
+                return false;
+            }
+            on_button(button, down, true);
+            return true;
+        };
         switch (message) {
         case WM_MOUSEMOVE: {
-            // The move is swallowed, so the cursor stays parked and info.pt
-            // is the parked position plus this movement.
             const int dx = info.pt.x - parked_.x;
             const int dy = info.pt.y - parked_.y;
             if (dx != 0 || dy != 0)
                 handler_->motion(dx, dy);
-            break;
+            return true;
         }
         case WM_LBUTTONDOWN:
         case WM_LBUTTONUP:
-            handler_->button(1, message == WM_LBUTTONDOWN);
-            break;
+            return press(1, message == WM_LBUTTONDOWN);
         case WM_RBUTTONDOWN:
         case WM_RBUTTONUP:
-            handler_->button(2, message == WM_RBUTTONDOWN);
-            break;
+            return press(2, message == WM_RBUTTONDOWN);
         case WM_MBUTTONDOWN:
         case WM_MBUTTONUP:
-            handler_->button(3, message == WM_MBUTTONDOWN);
-            break;
+            return press(3, message == WM_MBUTTONDOWN);
         case WM_XBUTTONDOWN:
         case WM_XBUTTONUP:
-            handler_->button(HIWORD(info.mouseData) == XBUTTON1 ? 4U : 5U,
-                             message == WM_XBUTTONDOWN);
-            break;
+            return press(HIWORD(info.mouseData) == XBUTTON1 ? 4U : 5U, message == WM_XBUTTONDOWN);
         case WM_MOUSEWHEEL:
             handler_->scroll(static_cast<short>(HIWORD(info.mouseData)) / double{WHEEL_DELTA}, 0.0);
-            break;
+            return true;
         case WM_MOUSEHWHEEL:
             handler_->scroll(0.0, static_cast<short>(HIWORD(info.mouseData)) / double{WHEEL_DELTA});
-            break;
+            return true;
         default:
-            break;
+            return true;
         }
-        return true;
     }
 
     bool on_key(const WPARAM message, const KBDLLHOOKSTRUCT& info) {
-        // Leave alone what another program injected.
-        if ((info.flags & LLKHF_INJECTED) != 0)
+        if (!grabbed_ || (info.flags & LLKHF_INJECTED) != 0)
             return false;
         const bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
-        const bool was_grabbed = grabbed_;
-        HidKey key;
         const unsigned code =
             linux_code(info.scanCode, (info.flags & LLKHF_EXTENDED) != 0, info.vkCode);
-        if (code != 0 && evdev_to_hid(code, key))
-            handler_->key(key, down, was_grabbed);
-        return was_grabbed;
+        if (!down && code < pass_keys_.size() && pass_keys_[code]) {
+            pass_keys_[code] = false;
+            held_keys_[code] = false;
+            return false;
+        }
+        on_key_code(code, down, true);
+        return true;
     }
 
     static LRESULT CALLBACK mouse_proc(const int code, const WPARAM wparam, const LPARAM lparam) {
@@ -360,10 +369,13 @@ class WindowsCapture final : public Capture {
     HWND window_{};
     HHOOK mouse_hook_{};
     HHOOK keyboard_hook_{};
-    std::vector<Rect> zones_;
-    std::vector<Barrier> barriers_;
-    bool grabbed_{};
+    std::atomic<bool> grabbed_{};
     POINT parked_{};
+    POINT before_{};
+    std::bitset<256> held_keys_{};
+    std::bitset<256> pass_keys_{};
+    std::bitset<9> held_buttons_{};
+    std::bitset<9> pass_buttons_{};
     std::mutex mutex_;
     std::vector<std::function<void()>> tasks_;
 };

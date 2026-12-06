@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 #include "app.hpp"
-#include "tabs.hpp"
+#include "look.hpp"
 
+#include "autostart.hpp"
 #include "control.hpp"
 #include "paths.hpp"
 #include "process.hpp"
-#include "store.hpp"
+
+#include <imgui.h>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -13,261 +15,145 @@
 #include <mach-o/dyld.h>
 #endif
 
-#include <GLFW/glfw3.h>
-
 #include <algorithm>
-#include <cmath>
+#include <fstream>
 #include <sstream>
 
-using namespace hids;
-
 namespace gui {
-
-void load_config(App& app) {
-    // The page that is open is kept by its serial: the files are sorted, so
-    // a device added or removed before it moves its index.
-    const std::string open_serial =
-        app.device < app.config.devices.size() ? app.config.devices[app.device].serial : "";
-    Config loaded;
-    app.config_error = load_store(loaded);
-    if (app.config_error.empty())
-        app.config = std::move(loaded);
-    app.dirty = false;
-    app.field_errors.clear();
-    app.editing.clear();
-    const size_t again =
-        open_serial.empty() ? app.config.devices.size() : find_device(app.config, open_serial);
-    if (again < app.config.devices.size())
-        app.device = again;
-    else if (app.device >= app.config.devices.size())
-        app.device = 0;
-}
-
-// The monitors as the toolkit sees them, for the picture while no daemon is
-// there to report its own. Their names need not be the daemon's.
-std::vector<Monitor> toolkit_monitors() {
-    std::vector<Monitor> result;
-    int count = 0;
-    GLFWmonitor** monitors = glfwGetMonitors(&count);
-    for (int index = 0; index < count; ++index) {
-        const GLFWvidmode* mode = glfwGetVideoMode(monitors[index]);
-        if (mode == nullptr)
-            continue;
-        Monitor monitor;
-        const char* name = glfwGetMonitorName(monitors[index]);
-        monitor.name = name != nullptr ? name : "";
-        glfwGetMonitorPos(monitors[index], &monitor.rect.x, &monitor.rect.y);
-        // A Wayland video mode is in device pixels; positions are logical.
-        float scale_x = 1.0F;
-        float scale_y = 1.0F;
-        if (glfwGetPlatform() == GLFW_PLATFORM_WAYLAND)
-            glfwGetMonitorContentScale(monitors[index], &scale_x, &scale_y);
-        monitor.rect.w = static_cast<int>(
-            std::lround(static_cast<float>(mode->width) / std::max(scale_x, 0.25F)));
-        monitor.rect.h = static_cast<int>(
-            std::lround(static_cast<float>(mode->height) / std::max(scale_y, 0.25F)));
-        int width_mm = 0;
-        int height_mm = 0;
-        glfwGetMonitorPhysicalSize(monitors[index], &width_mm, &height_mm);
-        monitor.width_mm = width_mm;
-        monitor.height_mm = height_mm;
-        if (monitor.rect.w > 0 && monitor.rect.h > 0)
-            result.push_back(std::move(monitor));
-    }
-    return result;
-}
-
-void poll_daemon(App& app) {
-    std::string answer;
-    const bool was_running = app.daemon_running;
-    app.daemon_running = control_request("status", answer);
-    // Without the daemon the devices are not listed, so what was refused in
-    // their rows cannot be reached to be corrected; those values stay as the
-    // config has them.
-    if (was_running && !app.daemon_running) {
-        const auto device_row = [](const auto& row) { return row.first.rfind("*/", 0) != 0; };
-        std::erase_if(app.field_errors, device_row);
-        std::erase_if(app.editing, device_row);
-    }
-    // The "starting" note has served once it is up.
-    if (!was_running && app.daemon_running && !app.failed)
-        app.message.clear();
-    app.status.clear();
-    app.monitors.clear();
-    app.fresh.clear();
-    if (!app.daemon_running) {
-        app.monitors = toolkit_monitors();
-        return;
-    }
-    std::istringstream lines(answer);
-    std::string line;
-    while (std::getline(lines, line)) {
-        const size_t equals = line.find('=');
-        if (equals == std::string::npos)
-            continue;
-        const std::string key = line.substr(0, equals);
-        const std::string value = line.substr(equals + 1);
-        app.status[key] = value;
-        if (key.rfind("monitor.", 0) == 0) {
-            Monitor monitor;
-            std::istringstream fields(value);
-            fields >> monitor.name >> monitor.rect.x >> monitor.rect.y >> monitor.rect.w >>
-                monitor.rect.h >> monitor.width_mm >> monitor.height_mm;
-            if (monitor.rect.w > 0 && monitor.rect.h > 0)
-                app.monitors.push_back(std::move(monitor));
-        } else if (key.rfind("new.", 0) == 0) {
-            app.fresh.push_back({key.substr(4), value, LinkKind::unset});
-        }
-    }
-    for (NewDevice& fresh : app.fresh) {
-        const auto found = app.status.find("new_link." + fresh.serial);
-        if (found != app.status.end())
-            fresh.link = found->second == "mim"   ? LinkKind::mim
-                         : found->second == "aoa" ? LinkKind::aoa
-                                                  : LinkKind::unset;
-    }
-    // Still starting: it has no monitors to report yet.
-    if (app.monitors.empty())
-        app.monitors = toolkit_monitors();
-}
-
 namespace {
 
-void drop_rows_with(App& app, const std::string& prefix) {
-    const auto matches = [&](const auto& row) { return row.first.rfind(prefix, 0) == 0; };
-    std::erase_if(app.editing, matches);
-    std::erase_if(app.field_errors, matches);
+std::filesystem::path daemon_program(const App& app) {
+#ifdef _WIN32
+    return app.program_dir / "hid_share_daemon.exe";
+#else
+    return app.program_dir / "hid_share_daemon";
+#endif
+}
+
+std::string value(const App& app, const std::string& key) {
+    const auto found = app.status.find(key);
+    return found != app.status.end() ? found->second : std::string();
+}
+
+std::string device_value(const App& app, const std::string& serial, const char* key) {
+    return value(app, "device." + serial + "." + key);
+}
+
+// Sends a command; shows its error, if any, at the bottom.
+void send(App& app, const std::string& line) {
+    std::string answer;
+    if (!hids::control_request(line, answer)) {
+        app.message = "The daemon is not running.";
+        app.failed = true;
+        return;
+    }
+    while (!answer.empty() && answer.back() == '\n')
+        answer.pop_back();
+    app.failed = answer.rfind("error=", 0) == 0;
+    app.message = app.failed ? answer.substr(6) : std::string();
+    app.next_poll = 0.0;
+}
+
+void read_log(App& app) {
+    const std::string folder = value(app, "settings");
+    std::ifstream file(std::filesystem::path(folder.empty() ? hids::settings_dir() : folder) /
+                       "daemon.log");
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(file, line))
+        lines.push_back(line);
+    const size_t keep = 200;
+    if (lines.size() > keep)
+        lines.erase(lines.begin(), lines.end() - static_cast<std::ptrdiff_t>(keep));
+    app.log = std::move(lines);
+}
+
+void open_folder(const std::string& path) {
+#if defined(_WIN32)
+    static_cast<void>(hids::spawn_detached({"explorer.exe", path}));
+#elif defined(__APPLE__)
+    static_cast<void>(hids::spawn_detached({"open", path}));
+#else
+    static_cast<void>(hids::spawn_detached({"xdg-open", path}));
+#endif
+}
+
+void draw_device(App& app, const std::string& serial) {
+    ImGui::PushID(serial.c_str());
+    const std::string state = device_value(app, serial, "state");
+    const bool active = state == "active";
+    const bool connected = active || state == "connected";
+    const bool enabled = device_value(app, serial, "enabled") != "no";
+    const bool learning = value(app, "learning") == serial;
+
+    ImGui::TextUnformatted(active ? "[>]" : connected ? "[x]" : enabled ? "[ ]" : "[-]");
+    ImGui::SameLine();
+    const std::string title =
+        device_value(app, serial, "name") + "  (" + device_value(app, serial, "link") + ")";
+    ImGui::TextUnformatted(title.c_str());
+
+    ImGui::SameLine(ImGui::GetContentRegionAvail().x - look::px(150.0F) +
+                    ImGui::GetCursorStartPos().x);
+    ImGui::BeginDisabled(!connected);
+    if (ImGui::Button(active ? "Back to PC" : "Switch", ImVec2(look::px(100.0F), 0.0F)))
+        send(app, active ? "pc" : "switch " + serial);
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    bool on = enabled;
+    if (look::toggle("enabled", &on))
+        send(app, "enable " + serial + (on ? " on" : " off"));
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip(on ? "On: opened whenever it is plugged in" : "Off: left alone");
+
+    ImGui::Indent(look::px(30.0F));
+    const std::string key = device_value(app, serial, "switch_key");
+    ImGui::AlignTextToFramePadding();
+    if (learning)
+        ImGui::TextUnformatted("Press the shortcut now (Esc cancels)...");
+    else
+        ImGui::Text("Shortcut: %s", key.empty() ? "none" : key.c_str());
+    ImGui::SameLine();
+    if (learning) {
+        if (ImGui::SmallButton("Cancel"))
+            send(app, "learn cancel");
+    } else {
+        if (ImGui::SmallButton("Set"))
+            send(app, "learn " + serial);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Press a key combination or a side mouse button after this");
+        if (!key.empty()) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Clear"))
+                send(app, "key " + serial + " none");
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Forget"))
+        ImGui::OpenPopup("forget");
+    if (ImGui::BeginPopup("forget")) {
+        ImGui::Text("Remove %s and its file?", serial.c_str());
+        if (ImGui::Button("Remove")) {
+            send(app, "forget " + serial);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Keep"))
+            ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    const std::string status = device_value(app, serial, "status");
+    const std::string adb = device_value(app, serial, "adb");
+    if (!status.empty())
+        look::dim(status.c_str());
+    if (!adb.empty())
+        look::dim(("ADB: " + adb).c_str());
+    ImGui::Unindent(look::px(30.0F));
+    ImGui::Separator();
+    ImGui::PopID();
 }
 
 } // namespace
 
-void edited_directly(App& app, const std::string& serial, const std::string& section) {
-    drop_rows_with(app, serial + "/" + section + ".");
-    app.dirty = true;
-}
-
-void apply(App& app) {
-    app.failed = true;
-    if (!app.config_error.empty()) {
-        app.message = "Not saved: the files on disk could not be read (" + app.config_error + ").";
-        return;
-    }
-    if (!app.field_errors.empty()) {
-        // A row's id starts with the serial of its device, or "*" for the computer's.
-        const std::string where =
-            app.field_errors.begin()->first.substr(0, app.field_errors.begin()->first.find('/'));
-        app.message = "Not saved: a value is not valid. See the rows marked ERR on " +
-                      (where == "*" ? std::string("the Computer page") : "device " + where) + ".";
-        return;
-    }
-    const std::string problem = validate_config(app.config);
-    if (!problem.empty()) {
-        app.message = "Not saved: " + problem;
-        return;
-    }
-    if (!save_store(app.config)) {
-        app.message = "The config could not be written.";
-        return;
-    }
-    app.dirty = false;
-    app.failed = false;
-    app.editing.clear();
-    std::string answer;
-    if (!control_request("reload", answer)) {
-        app.message = "Saved. The daemon is not running.";
-    } else if (answer.rfind("error=", 0) == 0) {
-        app.message = answer.substr(6);
-        app.failed = true;
-    } else {
-        app.message = "Saved and applied.";
-    }
-    app.next_poll = 0.0;
-}
-
-std::string command(App& app, const std::string& line) {
-    std::string answer;
-    if (!control_request(line, answer))
-        return "The daemon is not running.";
-    app.next_poll = 0.0;
-    while (!answer.empty() && answer.back() == '\n')
-        answer.pop_back();
-    return answer;
-}
-
-void start_daemon(App& app) {
-#ifdef _WIN32
-    const std::filesystem::path program = app.program_dir / "hid_share_daemon.exe";
-#else
-    const std::filesystem::path program = app.program_dir / "hid_share_daemon";
-#endif
-    // The daemon writes its own log; it is stopped when this window closes.
-    app.failed = app.program_dir.empty() || !spawn_detached({program.string()});
-    app.started_daemon = app.started_daemon || !app.failed;
-    app.message = app.failed ? "Could not start " + program.string() : "Starting the daemon...";
-    app.next_poll = ImGui::GetTime() + 1.0;
-}
-
-void rescan_devices(App& app) {
-    const std::string answer = command(app, "rescan");
-    app.failed = answer != "ok";
-    app.message = app.failed ? (answer.rfind("error=", 0) == 0 ? answer.substr(6) : answer)
-                             : "Searched for phones and boards.";
-    poll_daemon(app);
-    // A search that could not look somewhere says so.
-    const auto missed = app.status.find("scan_error");
-    if (!app.failed && missed != app.status.end() && !missed->second.empty()) {
-        app.failed = true;
-        app.message = missed->second;
-    }
-}
-
-// "Connect" on a plugged-in device: it gets a file of its own and is opened.
-// Nothing is read from it and no other device is touched; its Setup tab says
-// what is left to enter.
-void connect_device(App& app, const std::string& serial) {
-    app.failed = true;
-    if (!app.daemon_running) {
-        app.message = "Start the daemon first.";
-        return;
-    }
-    // The daemon rewrites the config; nothing unsaved may be lost to that.
-    if (app.dirty) {
-        app.message = "Apply or revert your changes first.";
-        return;
-    }
-    const std::string answer = command(app, "connect " + serial);
-    if (answer != "ok") {
-        app.message = answer.rfind("error=", 0) == 0 ? answer.substr(6) : answer;
-        return;
-    }
-    load_config(app);
-    poll_daemon(app);
-    app.failed = false;
-    const size_t index = find_device(app.config, serial);
-    const bool board = index < app.config.devices.size() &&
-                       app.config.devices[index].link == LinkKind::mim;
-    app.message = board ? "Added. The Setup tab says what is left to do."
-                        : "Added. The Setup tab says what is left to do.";
-    if (index < app.config.devices.size()) {
-        app.device = index;
-        app.computer = false;
-        // A device that was just added is set up from its Setup tab.
-        app.device_tab = static_cast<int>(DeviceTab::setup);
-    }
-}
-
-std::string status_of(const App& app, const DeviceConfig& device, const char* key) {
-    const auto found = app.status.find("device." + device.serial + "." + std::string(key));
-    return found != app.status.end() ? found->second : std::string();
-}
-
-bool has_selection(const App& app) {
-    return !app.computer && app.device < app.config.devices.size();
-}
-
-// The folder this program is in, asked from the system. argv[0] would be
-// resolved against the working directory, which is not ours to trust when
-// the daemon is started from here.
 std::filesystem::path program_directory() {
     std::error_code ignored;
 #if defined(_WIN32)
@@ -287,19 +173,142 @@ std::filesystem::path program_directory() {
 #endif
 }
 
-// Opens a folder in the desktop environment's file manager (Explorer, Finder,
-// or the user's default desktop file manager via xdg-open).
-void open_in_file_manager(const std::filesystem::path& path) {
-    std::error_code error;
-    std::filesystem::create_directories(path, error);
-#if defined(_WIN32)
-    static_cast<void>(
-        spawn_detached({"explorer.exe", std::filesystem::path(path).make_preferred().string()}));
-#elif defined(__APPLE__)
-    static_cast<void>(spawn_detached({"open", path.string()}));
-#else
-    static_cast<void>(spawn_detached({"xdg-open", path.string()}));
-#endif
+void start_daemon(App& app, const double now) {
+    const std::filesystem::path program = daemon_program(app);
+    // Its own session: closing this window leaves it running.
+    if (app.program_dir.empty() || !hids::spawn_detached({program.string()})) {
+        app.message = "Could not start " + program.string();
+        app.failed = true;
+        return;
+    }
+    app.starting_until = now + 5.0;
+    app.next_poll = now + 0.3;
+}
+
+void poll(App& app, const double now) {
+    std::string answer;
+    app.running = hids::control_request("status", answer);
+    app.status.clear();
+    app.devices.clear();
+    app.fresh.clear();
+    app.autostart = hids::autostart_enabled();
+    if (!app.running)
+        return;
+    app.starting_until = 0.0;
+    std::istringstream lines(answer);
+    std::string line;
+    while (std::getline(lines, line)) {
+        const size_t equals = line.find('=');
+        if (equals == std::string::npos)
+            continue;
+        const std::string key = line.substr(0, equals);
+        app.status[key] = line.substr(equals + 1);
+        if (key.rfind("device.", 0) == 0 && key.size() > 12 &&
+            key.compare(key.size() - 5, 5, ".name") == 0)
+            app.devices.push_back(key.substr(7, key.size() - 12));
+        else if (key.rfind("new.", 0) == 0)
+            app.fresh.push_back(key.substr(4));
+    }
+    if (now >= app.next_log) {
+        read_log(app);
+        app.next_log = now + 1.0;
+    }
+}
+
+void draw(App& app, const double now) {
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(viewport->WorkPos);
+    ImGui::SetNextWindowSize(viewport->WorkSize);
+    ImGui::Begin("hid_share", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
+
+    if (!app.running) {
+        ImGui::TextUnformatted(now < app.starting_until ? "Starting the daemon..."
+                                                        : "The daemon is not running.");
+        if (now >= app.starting_until && ImGui::Button("Start the daemon"))
+            start_daemon(app, now);
+    } else {
+        const bool remote = value(app, "state") == "device";
+        ImGui::Text("Input: %s", remote ? "a device" : "this computer");
+        for (const std::string& serial : app.devices) {
+            if (device_value(app, serial, "state") == "active") {
+                ImGui::SameLine();
+                ImGui::Text("(%s)", device_value(app, serial, "name").c_str());
+            }
+        }
+        ImGui::SameLine(ImGui::GetContentRegionAvail().x - look::px(110.0F) +
+                        ImGui::GetCursorStartPos().x);
+        if (ImGui::Button("Stop daemon", ImVec2(look::px(110.0F), 0.0F)))
+            send(app, "quit");
+
+        // What keeps it from working, with what to do about it.
+        for (const char* key : {"capture_error", "usb_error", "config_error", "scan_error"}) {
+            const std::string text = value(app, key);
+            if (!text.empty()) {
+                ImGui::PushTextWrapPos(0.0F);
+                ImGui::Text("[!] %s", text.c_str());
+                ImGui::PopTextWrapPos();
+            }
+        }
+        const std::string ignored = value(app, "config_ignored");
+        if (!ignored.empty()) {
+            ImGui::PushTextWrapPos(0.0F);
+            look::dim(("Not used by this version (safe to delete): " + ignored).c_str());
+            ImGui::PopTextWrapPos();
+        }
+
+        look::heading("Devices");
+        ImGui::SameLine();
+        if (look::icon_button_refresh("rescan", "Look for phones and boards"))
+            send(app, "rescan");
+        if (app.devices.empty() && app.fresh.empty())
+            look::dim("Plug in a phone or a board, then press the refresh button.");
+        for (const std::string& serial : app.devices)
+            draw_device(app, serial);
+        for (const std::string& serial : app.fresh) {
+            ImGui::PushID(serial.c_str());
+            if (ImGui::Button("Add"))
+                send(app, "add " + serial);
+            ImGui::SameLine();
+            ImGui::Text("%s  (%s, %s)", value(app, "new." + serial).c_str(), serial.c_str(),
+                        value(app, "new_link." + serial).c_str());
+            ImGui::PopID();
+        }
+    }
+
+    look::heading("Settings");
+    bool autostart = app.autostart;
+    if (look::toggle("autostart", &autostart)) {
+        const std::string error = hids::set_autostart(autostart, daemon_program(app).string());
+        app.failed = !error.empty();
+        app.message = error;
+        app.autostart = hids::autostart_enabled();
+    }
+    ImGui::SameLine();
+    ImGui::TextUnformatted("Start the daemon at login");
+    if (ImGui::Button("Open the settings folder"))
+        open_folder(value(app, "settings").empty() ? hids::settings_dir() : value(app, "settings"));
+    ImGui::SameLine();
+    look::dim("Device files: device/<serial>.ini (USB ids, names, port). Reload after editing.");
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Reload"))
+        send(app, "reload");
+
+    if (!app.message.empty()) {
+        ImGui::PushTextWrapPos(0.0F);
+        ImGui::Text("%s%s", app.failed ? "[!] " : "", app.message.c_str());
+        ImGui::PopTextWrapPos();
+    }
+
+    look::heading("Log");
+    ImGui::BeginChild("log", ImVec2(0.0F, 0.0F), ImGuiChildFlags_Borders);
+    for (const std::string& line : app.log)
+        ImGui::TextUnformatted(line.c_str());
+    if (ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 1.0F)
+        ImGui::SetScrollHereY(1.0F);
+    ImGui::EndChild();
+    ImGui::End();
 }
 
 } // namespace gui

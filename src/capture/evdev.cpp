@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 //
-// The evdev backend: reads the kernel's input devices directly and takes
-// them with EVIOCGRAB. It works under any compositor and on the console, but
-// it cannot see the cursor, so the input only moves by hotkey or command.
-// It needs read access to /dev/input/event*. See docs/PLATFORMS.md.
+// The Linux backend: reads the kernel's input devices directly and takes them
+// with EVIOCGRAB. It sees every key whatever window has the focus (a full-screen
+// game included) and works under X11, any Wayland compositor and the console.
+// It needs read access to /dev/input/event*: membership of the `input` group.
 #include "capture.hpp"
 #include "task_queue.hpp"
 
@@ -17,13 +17,15 @@
 #include <atomic>
 #include <bitset>
 #include <cerrno>
+#include <chrono>
 #include <filesystem>
+#include <vector>
 
 namespace hids {
 namespace {
 
-// How often new devices (a mouse plugged in later) are looked for.
-constexpr int rescan_ms = 3000;
+// How often devices plugged in later are looked for.
+constexpr auto rescan_period = std::chrono::seconds(2);
 
 bool has_bit(const unsigned long* bits, const unsigned index) noexcept {
     constexpr unsigned word = 8 * sizeof(unsigned long);
@@ -34,72 +36,71 @@ class EvdevCapture final : public Capture {
   public:
     ~EvdevCapture() override {
         for (const Device& device : devices_) {
-            if (physically_grabbed_)
+            if (device.grabbed)
                 ioctl(device.fd, EVIOCGRAB, 0);
             close(device.fd);
         }
     }
 
     const char* name() const noexcept override { return "evdev"; }
-    bool sees_local_keys() const noexcept override { return true; }
 
-    std::string start(CaptureHandler& handler, const CaptureEnv&) override {
+    std::string start(CaptureHandler& handler) override {
         handler_ = &handler;
-        scan();
-        if (devices_.empty())
-            return "no keyboard or mouse under /dev/input could be opened; the user needs "
-                   "read access to /dev/input/event* (docs/PLATFORMS.md)";
-        return {};
+        bool denied = false;
+        scan(&denied);
+        if (!devices_.empty())
+            return {};
+        if (denied)
+            return "no permission to read /dev/input/event*. Run: sudo usermod -aG input $USER "
+                   "and log out and back in";
+        return "no keyboard or mouse was found under /dev/input";
     }
-
-    // There is no display to ask. One nominal monitor lets a layout resolve;
-    // its edge is never watched.
-    std::vector<Monitor> monitors() override {
-        return {{"evdev", {0, 0, 1920, 1080}, 508.0, 286.0}};
-    }
-
-    std::string set_barriers(const std::vector<Barrier>&) override { return {}; }
 
     bool grab() override {
-        grabbed_ = true;
+        wanted_ = true;
         grab_when_idle();
         return true;
     }
 
-    void release(int, int) override {
-        grabbed_ = false;
-        if (physically_grabbed_) {
-            for (const Device& device : devices_)
+    void release() override {
+        wanted_ = false;
+        for (Device& device : devices_) {
+            if (device.grabbed)
                 ioctl(device.fd, EVIOCGRAB, 0);
-            physically_grabbed_ = false;
+            device.grabbed = false;
         }
+        grabbed_ = false;
     }
 
     void run() override {
         std::vector<pollfd> fds;
+        auto next_scan = std::chrono::steady_clock::now() + rescan_period;
         while (!stopping_.load(std::memory_order_acquire)) {
             fds.clear();
             fds.push_back({tasks_.fd(), POLLIN, 0});
             for (const Device& device : devices_)
                 fds.push_back({device.fd, POLLIN, 0});
-            const int ready = poll(fds.data(), fds.size(), rescan_ms);
-            if (ready < 0)
-                continue;
-            if (ready == 0) {
-                scan();
-                continue;
+            const int ready = poll(fds.data(), fds.size(), 1000);
+            if (std::chrono::steady_clock::now() >= next_scan) {
+                scan(nullptr);
+                next_scan = std::chrono::steady_clock::now() + rescan_period;
             }
+            if (ready <= 0)
+                continue;
             if ((fds[0].revents & POLLIN) != 0)
                 tasks_.drain();
-            bool lost = false;
-            for (size_t index = 1; index < fds.size(); ++index) {
-                if ((fds[index].revents & (POLLERR | POLLHUP)) != 0)
-                    lost = true;
-                else if ((fds[index].revents & POLLIN) != 0)
-                    read_device(devices_[index - 1]);
+            std::vector<int> gone;
+            // Handlers do not change the list, so the indexes still match.
+            const size_t count = std::min(fds.size() - 1, devices_.size());
+            for (size_t index = 0; index < count; ++index) {
+                const short events = fds[index + 1].revents;
+                if ((events & POLLIN) != 0)
+                    read_device(devices_[index]);
+                if ((events & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+                    gone.push_back(devices_[index].fd);
             }
-            if (lost)
-                drop_dead();
+            if (!gone.empty())
+                drop(gone);
         }
     }
 
@@ -114,12 +115,12 @@ class EvdevCapture final : public Capture {
     struct Device {
         int fd{-1};
         std::string path;
+        bool grabbed{};
         double dx{};
         double dy{};
         double wheel{};
         double pan{};
-        // The keys this device holds down: they go away with it, so an
-        // unplugged keyboard cannot leave one held for good.
+        // The keys and buttons this device holds down: they go away with it.
         std::bitset<KEY_CNT> keys{};
     };
 
@@ -128,7 +129,7 @@ class EvdevCapture final : public Capture {
                            [](const Device& device) { return device.keys.any(); });
     }
 
-    void scan() {
+    void scan(bool* denied) {
         std::error_code ignored;
         for (const auto& entry : std::filesystem::directory_iterator("/dev/input", ignored)) {
             const std::string path = entry.path().string();
@@ -137,58 +138,78 @@ class EvdevCapture final : public Capture {
                             [&](const Device& device) { return device.path == path; }))
                 continue;
             const int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-            if (fd < 0)
+            if (fd < 0) {
+                if (denied != nullptr && (errno == EACCES || errno == EPERM))
+                    *denied = true;
                 continue;
+            }
             unsigned long keys[KEY_MAX / (8 * sizeof(unsigned long)) + 1]{};
             unsigned long rel[REL_MAX / (8 * sizeof(unsigned long)) + 1]{};
             ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keys), keys);
             ioctl(fd, EVIOCGBIT(EV_REL, sizeof rel), rel);
             const bool mouse = has_bit(rel, REL_X) && has_bit(keys, BTN_LEFT);
-            const bool keyboard = has_bit(keys, KEY_A) && has_bit(keys, KEY_ENTER);
+            // Any key at all: a keypad or a macro pad can hold a shortcut too.
+            bool keyboard = false;
+            for (unsigned code = KEY_ESC; code < BTN_MISC && !keyboard; ++code)
+                keyboard = has_bit(keys, code);
             if (!mouse && !keyboard) {
                 close(fd);
                 continue;
             }
-            if (physically_grabbed_)
-                ioctl(fd, EVIOCGRAB, 1);
             Device device;
             device.fd = fd;
             device.path = path;
             devices_.push_back(std::move(device));
+            if (grabbed_)
+                take(devices_.back());
         }
     }
 
-    void drop_dead() {
+    // A device another program holds already (a key remapper) is left to it:
+    // its events reach nobody else, and the remapper's own device is grabbed.
+    void take(Device& device) { device.grabbed = ioctl(device.fd, EVIOCGRAB, 1) == 0; }
+
+    // Unplugged devices. The keys they held are let go of, so nothing stays down.
+    void drop(const std::vector<int>& fds) {
         for (auto it = devices_.begin(); it != devices_.end();) {
-            input_event probe;
-            if (read(it->fd, &probe, sizeof probe) < 0 && errno == ENODEV) {
-                close(it->fd);
-                it = devices_.erase(it);
-            } else {
+            if (std::find(fds.begin(), fds.end(), it->fd) == fds.end()) {
                 ++it;
+                continue;
+            }
+            Device device = std::move(*it);
+            it = devices_.erase(it);
+            close(device.fd);
+            for (unsigned code = 0; code < device.keys.size(); ++code) {
+                if (!device.keys[code])
+                    continue;
+                unsigned button = 0;
+                HidKey key;
+                if (evdev_to_button(code, button))
+                    handler_->button(button, false, grabbed_);
+                else if (evdev_to_hid(code, key))
+                    handler_->key(key, false, grabbed_);
             }
         }
+        grab_when_idle();
     }
 
-    // Taking the devices while a key is down would leave the desktop
-    // thinking it is still held, so the kernel grab waits for the moment no
-    // key is pressed. Until it is in place nothing is sent to the phone:
-    // input never goes to both sides at once.
+    // Taking the devices while a key is down would leave the computer thinking
+    // it is still held, so the grab waits until nothing is pressed. Until then
+    // nothing goes to the device: input never goes to both sides at once.
     void grab_when_idle() {
-        if (!grabbed_ || physically_grabbed_ || any_key_held())
+        if (!wanted_ || grabbed_ || any_key_held())
             return;
-        for (size_t index = 0; index < devices_.size(); ++index) {
-            if (ioctl(devices_[index].fd, EVIOCGRAB, 1) == 0)
-                continue;
-            // One device could not be taken (another program holds it):
-            // give the others back and stay on the PC.
-            for (size_t taken = 0; taken < index; ++taken)
-                ioctl(devices_[taken].fd, EVIOCGRAB, 0);
-            grabbed_ = false;
+        bool any = false;
+        for (Device& device : devices_) {
+            take(device);
+            any = any || device.grabbed;
+        }
+        if (!any) {
+            wanted_ = false;
             handler_->lost();
             return;
         }
-        physically_grabbed_ = true;
+        grabbed_ = true;
     }
 
     void read_device(Device& device) {
@@ -222,7 +243,7 @@ class EvdevCapture final : public Capture {
                 break;
             }
         } else if (event.type == EV_SYN && event.code == SYN_REPORT) {
-            if (physically_grabbed_) {
+            if (grabbed_) {
                 if (device.dx != 0.0 || device.dy != 0.0)
                     handler_->motion(device.dx, device.dy);
                 if (device.wheel != 0.0 || device.pan != 0.0)
@@ -236,13 +257,11 @@ class EvdevCapture final : public Capture {
                 device.keys[event.code] = down;
             unsigned button = 0;
             HidKey key;
-            if (evdev_to_button(event.code, button)) {
-                if (physically_grabbed_)
-                    handler_->button(button, down);
-            } else if (evdev_to_hid(event.code, key)) {
-                // The handler may grab or release from inside this call.
-                handler_->key(key, down, physically_grabbed_);
-            }
+            // The handler may grab or release from inside these calls.
+            if (evdev_to_button(event.code, button))
+                handler_->button(button, down, grabbed_);
+            else if (evdev_to_hid(event.code, key))
+                handler_->key(key, down, grabbed_);
             if (!down)
                 grab_when_idle();
         }
@@ -250,8 +269,9 @@ class EvdevCapture final : public Capture {
 
     CaptureHandler* handler_{};
     std::vector<Device> devices_;
+    // grab() was asked for; and the devices are taken.
+    bool wanted_{};
     bool grabbed_{};
-    bool physically_grabbed_{};
     TaskQueue tasks_;
     std::atomic<bool> stopping_{};
 };

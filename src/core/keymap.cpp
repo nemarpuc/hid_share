@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cctype>
+#include <cstdio>
 
 namespace hids {
 namespace {
@@ -66,12 +67,35 @@ struct Name {
     uint16_t usage;
 };
 
+// Names for keys that are not a letter, a digit or F1-F24. The first name of a
+// usage is the one format_hotkey() writes.
 constexpr Name names[] = {
-    {"escape", 0x29}, {"esc", 0x29},       {"space", 0x2C}, {"tab", 0x2B},
-    {"enter", 0x28},  {"backspace", 0x2A}, {"pause", 0x48}, {"scrolllock", 0x47},
-    {"insert", 0x49}, {"delete", 0x4C},    {"home", 0x4A},  {"end", 0x4D},
-    {"pageup", 0x4B}, {"pagedown", 0x4E},  {"up", 0x52},    {"down", 0x51},
-    {"left", 0x50},   {"right", 0x4F},
+    {"escape", 0x29},      {"esc", 0x29},
+    {"space", 0x2C},       {"tab", 0x2B},
+    {"enter", 0x28},       {"backspace", 0x2A},
+    {"pause", 0x48},       {"scrolllock", 0x47},
+    {"insert", 0x49},      {"delete", 0x4C},
+    {"home", 0x4A},        {"end", 0x4D},
+    {"pageup", 0x4B},      {"pagedown", 0x4E},
+    {"up", 0x52},          {"down", 0x51},
+    {"left", 0x50},        {"right", 0x4F},
+    {"capslock", 0x39},    {"numlock", 0x53},
+    {"printscreen", 0x46}, {"menu", 0x65},
+    {"minus", 0x2D},       {"equal", 0x2E},
+    {"leftbracket", 0x2F}, {"rightbracket", 0x30},
+    {"backslash", 0x31},   {"semicolon", 0x33},
+    {"apostrophe", 0x34},  {"grave", 0x35},
+    {"comma", 0x36},       {"period", 0x37},
+    {"slash", 0x38},       {"kp_divide", 0x54},
+    {"kp_multiply", 0x55}, {"kp_minus", 0x56},
+    {"kp_plus", 0x57},     {"kp_enter", 0x58},
+    {"kp_1", 0x59},        {"kp_2", 0x5A},
+    {"kp_3", 0x5B},        {"kp_4", 0x5C},
+    {"kp_5", 0x5D},        {"kp_6", 0x5E},
+    {"kp_7", 0x5F},        {"kp_8", 0x60},
+    {"kp_9", 0x61},        {"kp_0", 0x62},
+    {"kp_period", 0x63},   {"henkan", 0x8A},
+    {"muhenkan", 0x8B},    {"katakanahiragana", 0x88},
 };
 
 } // namespace
@@ -128,7 +152,7 @@ bool parse_hotkey(const std::string_view text, Hotkey& out) noexcept {
         size_t end = text.find('+', begin);
         if (end == std::string_view::npos)
             end = text.size();
-        std::array<char, 16> buffer{};
+        std::array<char, 24> buffer{};
         size_t length = 0;
         for (size_t i = begin; i < end; ++i) {
             const unsigned char c = static_cast<unsigned char>(text[i]);
@@ -157,6 +181,22 @@ bool parse_hotkey(const std::string_view text, Hotkey& out) noexcept {
             parsed.modifiers |= mod_meta;
         } else if (parsed.usage != 0) {
             return false;
+        } else if (token.size() == 6 && token.substr(0, 5) == "mouse" && token[5] >= '4' &&
+                   token[5] <= '8') {
+            parsed.usage = static_cast<uint16_t>(hotkey_button + (token[5] - '0'));
+        } else if (token.size() > 4 && token.size() <= 6 && token.substr(0, 4) == "key_") {
+            unsigned value = 0;
+            for (const char c : token.substr(4)) {
+                const int digit = c >= '0' && c <= '9'   ? c - '0'
+                                  : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                                                         : -1;
+                if (digit < 0)
+                    return false;
+                value = value * 16 + static_cast<unsigned>(digit);
+            }
+            if (value < 0x04 || value > 0xDF || modifier_bit(static_cast<uint16_t>(value)) != 0)
+                return false;
+            parsed.usage = static_cast<uint16_t>(value);
         } else if (token.size() == 1 && token[0] >= 'a' && token[0] <= 'z') {
             parsed.usage = static_cast<uint16_t>(0x04 + (token[0] - 'a'));
         } else if (token.size() == 1 && token[0] >= '1' && token[0] <= '9') {
@@ -193,6 +233,40 @@ bool parse_hotkey(const std::string_view text, Hotkey& out) noexcept {
         return false;
     out = parsed;
     return true;
+}
+
+std::string format_hotkey(const Hotkey& hotkey) {
+    if (!hotkey.set())
+        return {};
+    std::string text;
+    if ((hotkey.modifiers & mod_ctrl) != 0)
+        text += "ctrl+";
+    if ((hotkey.modifiers & mod_shift) != 0)
+        text += "shift+";
+    if ((hotkey.modifiers & mod_alt) != 0)
+        text += "alt+";
+    if ((hotkey.modifiers & mod_meta) != 0)
+        text += "meta+";
+    const uint16_t usage = hotkey.usage;
+    if (usage > hotkey_button && usage <= hotkey_button + 8)
+        return text + "mouse" + std::to_string(usage - hotkey_button);
+    if (usage >= 0x04 && usage <= 0x1D)
+        return text + static_cast<char>('a' + (usage - 0x04));
+    if (usage >= 0x1E && usage <= 0x26)
+        return text + static_cast<char>('1' + (usage - 0x1E));
+    if (usage == 0x27)
+        return text + "0";
+    if (usage >= 0x3A && usage <= 0x45)
+        return text + "f" + std::to_string(usage - 0x3A + 1);
+    if (usage >= 0x68 && usage <= 0x73)
+        return text + "f" + std::to_string(usage - 0x68 + 13);
+    for (const Name& name : names) {
+        if (name.usage == usage)
+            return text + std::string(name.name);
+    }
+    char hex[16];
+    std::snprintf(hex, sizeof hex, "key_%02x", static_cast<unsigned>(usage));
+    return text + hex;
 }
 
 } // namespace hids
