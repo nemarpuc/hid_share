@@ -65,6 +65,10 @@ target_link_libraries(hid_share_gui PRIVATE hid_share_control hid_share_output
                                                hid_share_look)
 target_compile_definitions(hid_share_gui PRIVATE
   HID_SHARE_VERSION="${PROJECT_VERSION}")
+if(WIN32)
+  # ShellExecuteExW, which starts the daemon with Windows' administrator prompt.
+  target_link_libraries(hid_share_gui PRIVATE shell32)
+endif()
 hid_share_warnings(hid_share_gui)
 if(MSVC)
   target_link_options(hid_share_gui PRIVATE /ENTRY:mainCRTStartup)

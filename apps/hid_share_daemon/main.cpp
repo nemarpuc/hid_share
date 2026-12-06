@@ -1,12 +1,23 @@
 // SPDX-License-Identifier: MIT
 //
-// hid_share_daemon: the background process. It has no window and prints
-// only to standard error; everything else goes through the control endpoint.
+// hid_share_daemon: the background process. It has no window; everything goes
+// through the control endpoint.
+//
+// Started without arguments it is a supervisor: it runs itself again with
+// --worker, which does the work, and starts the worker again whenever it ends
+// other than through `quit` (a crash included). The system gives the keyboard
+// and mouse back when a process ends, so a crash never leaves them taken.
 #include "control.hpp"
 #include "daemon.hpp"
+#include "paths.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 
@@ -15,9 +26,36 @@
 #else
 #include <csignal>
 #include <pthread.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 namespace {
+
+// A worker that ends this soon after it started counts toward a fast restart
+// loop; after `burst` of them in a row the supervisor waits longer.
+constexpr auto short_run = std::chrono::seconds(30);
+constexpr int burst = 5;
+constexpr auto restart_wait = std::chrono::seconds(1);
+constexpr auto burst_wait = std::chrono::seconds(15);
+
+std::string log_path() {
+    return (std::filesystem::path(hids::settings_dir()) / "daemon.log").string();
+}
+
+void supervisor_log(const std::string& text) {
+    const auto stamp = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    char clock[16] = "";
+    if (const std::tm* local = std::localtime(&stamp))
+        std::strftime(clock, sizeof clock, "%H:%M:%S", local);
+    std::ofstream(log_path(), std::ios::app) << clock << " " << text << "\n";
+    std::fprintf(stderr, "hid_share: %s\n", text.c_str());
+}
+
+bool already_running() {
+    std::string answer;
+    return hids::control_request("status", answer);
+}
 
 #ifdef _WIN32
 hids::Daemon* running = nullptr;
@@ -29,19 +67,7 @@ BOOL WINAPI console_handler(DWORD) {
 }
 #endif
 
-} // namespace
-
-int main(const int argc, char** argv) {
-    if (argc > 1 && (std::strcmp(argv[1], "--version") == 0 || std::strcmp(argv[1], "-V") == 0)) {
-        std::puts("hid_share_daemon " HID_SHARE_VERSION);
-        return 0;
-    }
-    if (argc > 1) {
-        std::puts("usage: hid_share_daemon [--version]\n"
-                  "Runs in the background; control it with hid_share or hid_share_gui.");
-        return std::strcmp(argv[1], "--help") == 0 ? 0 : 2;
-    }
-
+int run_worker() {
 #ifndef _WIN32
     // Signals are taken by one thread below; every other thread, including
     // the ones libraries start, inherits the mask and never sees them.
@@ -55,17 +81,12 @@ int main(const int argc, char** argv) {
 #endif
 
     hids::Daemon daemon;
-#ifdef _WIN32
-    running = &daemon;
-#endif
     hids::ControlServer control;
     const std::string error =
         control.start([&daemon](const std::string& line) { return daemon.command(line); });
     if (!error.empty()) {
-        // One daemon per user. A second start (the window, a login entry) is no
-        // failure, so a service manager does not keep starting it again.
-        std::string answer;
-        if (hids::control_request("status", answer)) {
+        // One daemon per user. A second start is no failure.
+        if (already_running()) {
             std::fputs("hid_share: the daemon is already running\n", stderr);
             return 0;
         }
@@ -74,6 +95,7 @@ int main(const int argc, char** argv) {
     }
 
 #ifdef _WIN32
+    running = &daemon;
     SetConsoleCtrlHandler(console_handler, TRUE);
 #else
     std::thread([&daemon, signals] {
@@ -89,4 +111,148 @@ int main(const int argc, char** argv) {
     running = nullptr;
 #endif
     return code;
+}
+
+#ifdef _WIN32
+
+// Starts the worker; its exit code, or a description when it could not start.
+bool run_child(const std::wstring& program, DWORD& code) {
+    std::wstring line = L"\"" + program + L"\" --worker";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof startup;
+    PROCESS_INFORMATION info{};
+    if (!CreateProcessW(program.c_str(), line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr,
+                        &startup, &info))
+        return false;
+    CloseHandle(info.hThread);
+    WaitForSingleObject(info.hProcess, INFINITE);
+    code = 1;
+    GetExitCodeProcess(info.hProcess, &code);
+    CloseHandle(info.hProcess);
+    return true;
+}
+
+int supervise() {
+    wchar_t buffer[MAX_PATH];
+    const DWORD length = GetModuleFileNameW(nullptr, buffer, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH)
+        return run_worker();
+    const std::wstring program(buffer, length);
+    int fast = 0;
+    for (;;) {
+        const auto started = std::chrono::steady_clock::now();
+        DWORD code = 0;
+        if (!run_child(program, code)) {
+            supervisor_log("the worker could not be started");
+            return 1;
+        }
+        if (code == 0)
+            return 0;
+        char text[64];
+        std::snprintf(text, sizeof text, "the daemon ended (code 0x%08lX); starting it again",
+                      static_cast<unsigned long>(code));
+        supervisor_log(text);
+        fast = std::chrono::steady_clock::now() - started < short_run ? fast + 1 : 0;
+        std::this_thread::sleep_for(fast >= burst ? burst_wait : restart_wait);
+    }
+}
+
+#else
+
+std::atomic<pid_t> g_child{0};
+std::atomic<bool> g_stopping{false};
+
+int supervise(const sigset_t& signals) {
+    const std::string program = hids::executable_path();
+    if (program.empty())
+        return run_worker();
+    // Signals for the supervisor stop the worker too, and then the supervisor.
+    std::thread([signals] {
+        int received = 0;
+        sigwait(&signals, &received);
+        g_stopping.store(true);
+        const pid_t child = g_child.load();
+        if (child > 0)
+            kill(child, SIGTERM);
+    }).detach();
+
+    int fast = 0;
+    while (!g_stopping.load()) {
+        const auto started = std::chrono::steady_clock::now();
+        const pid_t child = fork();
+        if (child < 0) {
+            supervisor_log(std::string("the worker could not be started: ") + std::strerror(errno));
+            return 1;
+        }
+        if (child == 0) {
+            sigset_t none;
+            sigemptyset(&none);
+            pthread_sigmask(SIG_SETMASK, &none, nullptr);
+            execl(program.c_str(), program.c_str(), "--worker", static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        g_child.store(child);
+        // A signal that came between the check above and the fork.
+        if (g_stopping.load())
+            kill(child, SIGTERM);
+        int status = 0;
+        while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
+        }
+        g_child.store(0);
+        if (g_stopping.load() || (WIFEXITED(status) && WEXITSTATUS(status) == 0))
+            return 0;
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 127) {
+            supervisor_log("the worker could not be run: " + program);
+            return 1;
+        }
+        supervisor_log(WIFSIGNALED(status)
+                           ? "the daemon ended (signal " + std::to_string(WTERMSIG(status)) +
+                                 "); starting it again"
+                           : "the daemon ended (code " + std::to_string(WEXITSTATUS(status)) +
+                                 "); starting it again");
+        fast = std::chrono::steady_clock::now() - started < short_run ? fast + 1 : 0;
+        const auto until =
+            std::chrono::steady_clock::now() + (fast >= burst ? burst_wait : restart_wait);
+        while (!g_stopping.load() && std::chrono::steady_clock::now() < until)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    return 0;
+}
+
+#endif
+
+} // namespace
+
+int main(const int argc, char** argv) {
+    if (argc > 1 && (std::strcmp(argv[1], "--version") == 0 || std::strcmp(argv[1], "-V") == 0)) {
+        std::puts("hid_share_daemon " HID_SHARE_VERSION);
+        return 0;
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--worker") == 0)
+        return run_worker();
+    if (argc > 1) {
+        std::puts("usage: hid_share_daemon [--version]\n"
+                  "Runs in the background; control it with hid_share or hid_share_gui.");
+        return std::strcmp(argv[1], "--help") == 0 ? 0 : 2;
+    }
+    if (already_running()) {
+        std::fputs("hid_share: the daemon is already running\n", stderr);
+        return 0;
+    }
+    // Each start begins the log afresh; restarts after a crash add to it.
+    {
+        std::ofstream fresh(log_path(), std::ios::trunc);
+    }
+#ifdef _WIN32
+    return supervise();
+#else
+    sigset_t signals;
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGINT);
+    sigaddset(&signals, SIGTERM);
+    sigaddset(&signals, SIGHUP);
+    pthread_sigmask(SIG_BLOCK, &signals, nullptr);
+    std::signal(SIGPIPE, SIG_IGN);
+    return supervise(signals);
+#endif
 }

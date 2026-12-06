@@ -4,6 +4,7 @@
 #include "hid_share/ini_edit.hpp"
 
 #include "adb.hpp"
+#include "autostart.hpp"
 #include "paths.hpp"
 #include "store.hpp"
 
@@ -213,10 +214,8 @@ bool Daemon::start_capture(std::unique_ptr<Capture> given) {
 }
 
 int Daemon::run(std::unique_ptr<Capture> given) {
-    // Each run starts the log over, so it never grows without bound.
-    {
-        const std::ofstream fresh(log_file(), std::ios::trunc);
-    }
+    // The log is started over by hid_share_daemon's supervisor, once per start,
+    // so a restart after a crash keeps what led to it.
     LogWriter writer;
     log_writer.store(&writer);
     log_line("hid_share daemon started");
@@ -228,6 +227,7 @@ int Daemon::run(std::unique_ptr<Capture> given) {
         log_line("ignored (not used by this version): " + config_ignored_);
     rebuild_devices();
 
+    autostart_.store(autostart_enabled());
     hub_error_ = hub_.start();
     if (!hub_error_.empty())
         log_line(hub_error_);
@@ -930,6 +930,7 @@ std::string Daemon::render_status() {
     const int active = active_.load();
     std::string head = "protocol=4\nstate=";
     head += active >= 0 ? "device\n" : "pc\n";
+    head += autostart_.load() ? "autostart=yes\n" : "autostart=no\n";
     return head + view;
 }
 
@@ -943,6 +944,21 @@ std::string Daemon::command(const std::string& line) {
     }
     if (verb == "status")
         return render_status();
+    if (verb == "autostart") {
+        std::string value;
+        words >> value;
+        if (value != "on" && value != "off")
+            return "error=autostart on|off";
+        const std::lock_guard<std::mutex> lock(autostart_mutex_);
+        const std::string error = set_autostart(value == "on");
+        autostart_.store(autostart_enabled());
+        if (!error.empty()) {
+            log_line("start at login: " + one_line(error));
+            return "error=" + one_line(error);
+        }
+        log_line(value == "on" ? "starts at login" : "no longer starts at login");
+        return "ok";
+    }
 
     std::string answer = "error=unknown command";
     const std::string rest = rest_of(words);

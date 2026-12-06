@@ -20,6 +20,7 @@ const char* const usage = "usage: hid_share COMMAND\n"
                           "  forget NAME            remove a device's file\n"
                           "  rescan                 look for phones and boards\n"
                           "  reload                 read the files again\n"
+                          "  autostart on|off       start the daemon at login\n"
                           "  quit                   stop the daemon\n";
 
 } // namespace

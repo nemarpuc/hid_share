@@ -9,6 +9,7 @@
 #include <system_error>
 
 #if defined(_WIN32)
+#include <sddl.h>
 #include <windows.h>
 #else
 #include <cerrno>
@@ -30,24 +31,26 @@ std::string env(const char* name) {
     return value != nullptr ? value : "";
 }
 
-fs::path executable_directory() {
+fs::path executable_file() {
     std::error_code ignored;
 #if defined(_WIN32)
     wchar_t buffer[MAX_PATH];
     const DWORD length = GetModuleFileNameW(nullptr, buffer, MAX_PATH);
     if (length == 0 || length >= MAX_PATH)
         return {};
-    return fs::path(buffer).parent_path();
+    return fs::path(buffer);
 #elif defined(__APPLE__)
     char buffer[4096];
     uint32_t size = sizeof buffer;
     if (_NSGetExecutablePath(buffer, &size) != 0)
         return {};
-    return fs::canonical(buffer, ignored).parent_path();
+    return fs::canonical(buffer, ignored);
 #else
-    return fs::read_symlink("/proc/self/exe", ignored).parent_path();
+    return fs::read_symlink("/proc/self/exe", ignored);
 #endif
 }
+
+fs::path executable_directory() { return executable_file().parent_path(); }
 
 // A user's own folder for the settings, used where the program's folder
 // cannot be written to (an installed copy).
@@ -111,6 +114,29 @@ fs::path find_settings_directory() {
 
 } // namespace
 
+std::string executable_path() { return executable_file().string(); }
+
+#if defined(_WIN32)
+std::string user_sid() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+        return {};
+    DWORD size = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+    std::string buffer(size, '\0');
+    std::string text;
+    if (size != 0 && GetTokenInformation(token, TokenUser, buffer.data(), size, &size)) {
+        LPSTR sid = nullptr;
+        if (ConvertSidToStringSidA(reinterpret_cast<TOKEN_USER*>(buffer.data())->User.Sid, &sid)) {
+            text = sid;
+            LocalFree(sid);
+        }
+    }
+    CloseHandle(token);
+    return text;
+}
+#endif
+
 std::string settings_dir() {
     // Worked out once: the daemon asks for the log's place on every line.
     static const std::string directory = find_settings_directory().string();
@@ -123,7 +149,10 @@ std::string state_file_path() { return (fs::path(settings_dir()) / "state.ini").
 
 std::string control_endpoint() {
 #if defined(_WIN32)
-    return R"(\\.\pipe\hid_share)";
+    // One pipe per user: an elevated daemon and a plain client of the same user
+    // share the SID, another user never meets it.
+    const std::string sid = user_sid();
+    return sid.empty() ? std::string() : R"(\\.\pipe\hid_share-)" + sid;
 #else
     // XDG_RUNTIME_DIR is already private to the user.
     const std::string runtime = env("XDG_RUNTIME_DIR");

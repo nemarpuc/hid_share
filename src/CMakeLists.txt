@@ -38,8 +38,7 @@ endif()
 
 # --- Control endpoint, shared by the daemon and its clients ---
 
-add_library(hid_share_control STATIC daemon/control.cpp daemon/paths.cpp daemon/store.cpp
-                                     daemon/autostart.cpp)
+add_library(hid_share_control STATIC daemon/control.cpp daemon/paths.cpp daemon/store.cpp)
 target_include_directories(hid_share_control PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/daemon")
 target_link_libraries(hid_share_control PUBLIC hid_share_core Threads::Threads)
 if(WIN32)
@@ -47,7 +46,8 @@ if(WIN32)
 endif()
 hid_share_warnings(hid_share_control)
 
-add_library(hid_share_daemon_lib STATIC daemon/daemon.cpp daemon/usb_watch.cpp)
+add_library(hid_share_daemon_lib STATIC daemon/daemon.cpp daemon/usb_watch.cpp
+                                        daemon/autostart.cpp)
 target_link_libraries(hid_share_daemon_lib PUBLIC hid_share_control hid_share_capture
                                                      hid_share_output)
 hid_share_warnings(hid_share_daemon_lib)

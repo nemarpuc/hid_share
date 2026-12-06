@@ -6,7 +6,7 @@ Three programs:
 - `hid_share_gui` shows what the daemon sees and sends it commands. Closing it leaves the daemon running.
 - `hid_share COMMAND` sends one command from a terminal.
 
-Only one daemon runs per user; starting a second one does nothing.
+Only one daemon runs per user; starting a second one does nothing. If it crashes it is started again ([PLATFORMS.md](PLATFORMS.md)). On Windows it asks for administrator rights when it starts.
 
 ## Adding a device
 
@@ -47,6 +47,7 @@ While the daemon holds a phone, `adb` cannot open it. Set `proxy = true` under `
 | `forget NAME` | delete a device's file |
 | `rescan` | look for phones and search the serial ports for boards |
 | `reload` | read the files again |
+| `autostart on\|off` | start the daemon at login |
 | `quit` | stop the daemon |
 
 The daemon's log is `daemon.log` in the settings folder, started over on every run; the window shows its end.
@@ -56,5 +57,5 @@ The daemon's log is `daemon.log` in the settings folder, started over on every r
 - Unit tests: the files, shortcuts, and the edit that keeps a file's comments.
 - `hid_share.board`: a board against libmimusb's simulated board (the firmware core run on this PC): it attaches with the ids from its file, and mouse, keyboard and media reports arrive.
 - `hid_share.daemon`: the daemon end to end against the simulated board and a stand-in keyboard backend: a shortcut takes the input and gives it back, keys reach the board only while it has the input, the shortcut's own keys never do, a recorded shortcut is written to the file, the window's switch command works.
-- The daemon on Linux without the `input` group: it keeps running, answers commands and names the fix; it starts again after being killed.
-- **Not tested:** the `evdev`, `windows` and `macos` keyboard backends with a real keyboard; a real board, phone or target machine; any game.
+- The daemon on Linux without the `input` group: it keeps running, answers commands and names the fix. Killed with SIGSEGV or SIGABRT, it is started again within a second; `quit` and SIGTERM stop it for good; `autostart on|off` writes and removes the autostart entry.
+- **Not tested:** the `evdev`, `windows` and `macos` keyboard backends with a real keyboard; the administrator prompt, the elevated pipe and the logon task on real Windows (built in CI only); a real board, phone or target machine; any game.

@@ -4,6 +4,7 @@
 #include "paths.hpp"
 
 #ifdef _WIN32
+#include <sddl.h>
 #include <windows.h>
 #else
 #include <cerrno>
@@ -82,24 +83,80 @@ std::string ControlServer::start(Handler handler) {
     return {};
 }
 
+namespace {
+
+// How long a connected client may take to send its line or read the answer.
+constexpr DWORD client_timeout_ms = 2000;
+
+// Waits for an overlapped call to finish, at most client_timeout_ms or until
+// stop is set. False (and the call cancelled) otherwise.
+bool finish(const HANDLE pipe, OVERLAPPED& call, DWORD& done, const HANDLE stop) {
+    const HANDLE waits[] = {call.hEvent, stop};
+    if (WaitForMultipleObjects(2, waits, FALSE, client_timeout_ms) != WAIT_OBJECT_0) {
+        CancelIoEx(pipe, &call);
+        GetOverlappedResult(pipe, &call, &done, TRUE);
+        return false;
+    }
+    return GetOverlappedResult(pipe, &call, &done, FALSE) != 0;
+}
+
+// The daemon may run as administrator (docs/PLATFORMS.md) while the window and
+// the command-line client do not. The pipe is open to this user (and SYSTEM and
+// the administrators), and its Low mandatory label lets a client of lower
+// integrity than the daemon write to it; no other user may open it.
+struct PipeSecurity {
+    PipeSecurity() {
+        const std::string sddl =
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;" + user_sid() + ")S:(ML;;NW;;;LW)";
+        if (ConvertStringSecurityDescriptorToSecurityDescriptorA(sddl.c_str(), SDDL_REVISION_1,
+                                                                 &descriptor, nullptr)) {
+            attributes.nLength = sizeof attributes;
+            attributes.lpSecurityDescriptor = descriptor;
+            attributes.bInheritHandle = FALSE;
+        }
+    }
+    ~PipeSecurity() {
+        if (descriptor != nullptr)
+            LocalFree(descriptor);
+    }
+    PipeSecurity(const PipeSecurity&) = delete;
+    PipeSecurity& operator=(const PipeSecurity&) = delete;
+    SECURITY_ATTRIBUTES* get() { return descriptor != nullptr ? &attributes : nullptr; }
+
+    PSECURITY_DESCRIPTOR descriptor{};
+    SECURITY_ATTRIBUTES attributes{};
+};
+
+} // namespace
+
 void ControlServer::serve() {
     const std::string name = control_endpoint();
+    const HANDLE stop = static_cast<HANDLE>(stop_event_);
+    PipeSecurity security;
+    const HANDLE event = CreateEventA(nullptr, TRUE, FALSE, nullptr);
     while (!stopping_.load()) {
-        // The default security descriptor lets only the creating user and
-        // administrators open the pipe.
         const HANDLE pipe = CreateNamedPipeA(
             name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_UNLIMITED_INSTANCES, 65536, 65536, 0, nullptr);
-        if (pipe == INVALID_HANDLE_VALUE)
-            return;
-        OVERLAPPED overlapped{};
-        overlapped.hEvent = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+            PIPE_UNLIMITED_INSTANCES, 65536, 65536, 0, security.get());
+        if (pipe == INVALID_HANDLE_VALUE) {
+            // Never give up serving: try again shortly.
+            WaitForSingleObject(stop, 1000);
+            continue;
+        }
+        OVERLAPPED connecting{};
+        connecting.hEvent = event;
+        ResetEvent(event);
         bool connected =
-            ConnectNamedPipe(pipe, &overlapped) != 0 || GetLastError() == ERROR_PIPE_CONNECTED;
+            ConnectNamedPipe(pipe, &connecting) != 0 || GetLastError() == ERROR_PIPE_CONNECTED;
         if (!connected && GetLastError() == ERROR_IO_PENDING) {
-            const HANDLE waits[] = {overlapped.hEvent, static_cast<HANDLE>(stop_event_)};
+            const HANDLE waits[] = {event, stop};
             connected = WaitForMultipleObjects(2, waits, FALSE, INFINITE) == WAIT_OBJECT_0;
+            if (!connected) {
+                CancelIoEx(pipe, &connecting);
+                DWORD ignored = 0;
+                GetOverlappedResult(pipe, &connecting, &ignored, TRUE);
+            }
         }
         if (connected) {
             std::string line;
@@ -107,11 +164,10 @@ void ControlServer::serve() {
             for (;;) {
                 DWORD got = 0;
                 OVERLAPPED reading{};
-                reading.hEvent = overlapped.hEvent;
-                ResetEvent(reading.hEvent);
+                reading.hEvent = event;
+                ResetEvent(event);
                 if (!ReadFile(pipe, chunk, sizeof chunk, &got, &reading) &&
-                    (GetLastError() != ERROR_IO_PENDING ||
-                     !GetOverlappedResult(pipe, &reading, &got, TRUE)))
+                    (GetLastError() != ERROR_IO_PENDING || !finish(pipe, reading, got, stop)))
                     break;
                 line.append(chunk, got);
                 if (got == 0 || line.find('\n') != std::string::npos ||
@@ -126,19 +182,28 @@ void ControlServer::serve() {
                 const std::string answer = handler_(line);
                 DWORD wrote = 0;
                 OVERLAPPED writing{};
-                writing.hEvent = overlapped.hEvent;
-                ResetEvent(writing.hEvent);
+                writing.hEvent = event;
+                ResetEvent(event);
                 if (!WriteFile(pipe, answer.data(), static_cast<DWORD>(answer.size()), &wrote,
                                &writing) &&
                     GetLastError() == ERROR_IO_PENDING)
-                    GetOverlappedResult(pipe, &writing, &wrote, TRUE);
-                FlushFileBuffers(pipe);
+                    static_cast<void>(finish(pipe, writing, wrote, stop));
+                // The client closes its end once it has read the answer; until then
+                // disconnecting would throw the answer away. FlushFileBuffers would
+                // wait for that without a limit.
+                DWORD ignored = 0;
+                OVERLAPPED closing{};
+                closing.hEvent = event;
+                ResetEvent(event);
+                if (!ReadFile(pipe, chunk, sizeof chunk, &ignored, &closing) &&
+                    GetLastError() == ERROR_IO_PENDING)
+                    static_cast<void>(finish(pipe, closing, ignored, stop));
             }
         }
         DisconnectNamedPipe(pipe);
-        CloseHandle(overlapped.hEvent);
         CloseHandle(pipe);
     }
+    CloseHandle(event);
 }
 
 void ControlServer::stop() {

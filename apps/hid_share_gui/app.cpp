@@ -2,7 +2,6 @@
 #include "app.hpp"
 #include "look.hpp"
 
-#include "autostart.hpp"
 #include "control.hpp"
 #include "paths.hpp"
 #include "process.hpp"
@@ -10,6 +9,7 @@
 #include <imgui.h>
 
 #if defined(_WIN32)
+#include <shellapi.h>
 #include <windows.h>
 #elif defined(__APPLE__)
 #include <mach-o/dyld.h>
@@ -175,12 +175,37 @@ std::filesystem::path program_directory() {
 
 void start_daemon(App& app, const double now) {
     const std::filesystem::path program = daemon_program(app);
+    if (app.program_dir.empty()) {
+        app.message = "This program's folder is unknown.";
+        app.failed = true;
+        return;
+    }
+#ifdef _WIN32
+    // The daemon asks for administrator rights (its manifest), so Windows shows
+    // its prompt here. It runs on its own: closing this window leaves it running.
+    const std::wstring path = program.wstring();
+    SHELLEXECUTEINFOW info{};
+    info.cbSize = sizeof info;
+    info.fMask = SEE_MASK_NOASYNC;
+    info.lpVerb = L"runas";
+    info.lpFile = path.c_str();
+    info.nShow = SW_HIDE;
+    if (!ShellExecuteExW(&info)) {
+        app.failed = true;
+        app.message = GetLastError() == ERROR_CANCELLED
+                          ? "Administrator rights were not given, so the daemon did not start. "
+                            "Without them it cannot see games that run as administrator."
+                          : "Could not start " + program.string();
+        return;
+    }
+#else
     // Its own session: closing this window leaves it running.
-    if (app.program_dir.empty() || !hids::spawn_detached({program.string()})) {
+    if (!hids::spawn_detached({program.string()})) {
         app.message = "Could not start " + program.string();
         app.failed = true;
         return;
     }
+#endif
     app.starting_until = now + 5.0;
     app.next_poll = now + 0.3;
 }
@@ -191,7 +216,6 @@ void poll(App& app, const double now) {
     app.status.clear();
     app.devices.clear();
     app.fresh.clear();
-    app.autostart = hids::autostart_enabled();
     if (!app.running)
         return;
     app.starting_until = 0.0;
@@ -203,6 +227,8 @@ void poll(App& app, const double now) {
             continue;
         const std::string key = line.substr(0, equals);
         app.status[key] = line.substr(equals + 1);
+        if (key == "autostart")
+            app.autostart = app.status[key] == "yes";
         if (key.rfind("device.", 0) == 0 && key.size() > 12 &&
             key.compare(key.size() - 5, 5, ".name") == 0)
             app.devices.push_back(key.substr(7, key.size() - 12));
@@ -279,12 +305,12 @@ void draw(App& app, const double now) {
 
     look::heading("Settings");
     bool autostart = app.autostart;
+    ImGui::BeginDisabled(!app.running);
     if (look::toggle("autostart", &autostart)) {
-        const std::string error = hids::set_autostart(autostart, daemon_program(app).string());
-        app.failed = !error.empty();
-        app.message = error;
-        app.autostart = hids::autostart_enabled();
+        send(app, std::string("autostart ") + (autostart ? "on" : "off"));
+        app.autostart = autostart && !app.failed;
     }
+    ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::TextUnformatted("Start the daemon at login");
     if (ImGui::Button("Open the settings folder"))

@@ -18,6 +18,13 @@ namespace hids {
 // private to this user could be found for it.
 [[nodiscard]] std::string control_endpoint();
 
+// This program's own absolute path.
+[[nodiscard]] std::string executable_path();
+#if defined(_WIN32)
+// The user's SID as text (S-1-5-21-...); the same for an elevated process.
+[[nodiscard]] std::string user_sid();
+#endif
+
 [[nodiscard]] bool read_file(const std::string& path, std::string& out);
 // Writes through a temporary file so a crash never leaves half a file.
 [[nodiscard]] bool write_file(const std::string& path, const std::string& text);

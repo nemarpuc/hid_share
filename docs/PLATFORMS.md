@@ -1,5 +1,7 @@
 # Platforms
 
+`hid_share_daemon` is a small supervisor that runs the daemon (`--worker`) and starts it again a second later if it ends any other way than `quit` (a crash included); the reason is written to `daemon.log`. When a process ends the system gives the keyboard and mouse back, so a crash never leaves them taken.
+
 Each system has one keyboard backend. It sees every key whatever window has the focus, so shortcuts work in full-screen games. Until the permission below is given the daemon keeps running, says what is missing, and tries again every 3 seconds.
 
 ## Linux
@@ -14,10 +16,10 @@ Each system has one keyboard backend. It sees every key whatever window has the 
 
 - [Raw Input](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawinputdevice) with `RIDEV_INPUTSINK` sees keys while another window has the focus. Nothing is hooked while the computer has the input.
 - While a device has the input, `WH_KEYBOARD_LL` and `WH_MOUSE_LL` hooks swallow every event, and the cursor waits in the middle of the primary screen. Windows removes a low-level hook that does not return in time ([LowLevelKeyboardProc](https://learn.microsoft.com/en-us/windows/win32/winmsg/lowlevelkeyboardproc)); the daemon notices the next key that gets through and puts the hooks back.
-- A game run as administrator does not let a normal program see or block its input ([User Interface Privilege Isolation](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-securityoverview)): run hid_share as administrator too.
+- The daemon asks for administrator rights when it starts (Windows shows its prompt), because a program that is not elevated can neither see nor block the input of one that is, such as a game run as administrator ([User Interface Privilege Isolation](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-securityoverview)). The window and `hid_share` stay normal programs: the control pipe is open to the same user at a lower integrity level, and to no other user.
 - `Ctrl+Alt+Del` cannot be taken ([Disabling Shortcut Keys in Games](https://learn.microsoft.com/en-us/windows/win32/dxtecharts/disabling-shortcut-keys-in-games)).
 - Phones need a WinUSB driver ([libaoahid PORTING.md](https://github.com/nemarpuc/libaoahid/blob/main/docs/PORTING.md#windows)).
-- **Start the daemon at login** writes `hid_share_daemon` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` ([Run and RunOnce](https://learn.microsoft.com/en-us/windows/win32/setupapi/run-and-runonce-registry-keys)).
+- **Start the daemon at login** registers a Task Scheduler task `hid_share_daemon` that runs it at logon with the highest rights, so no prompt appears then ([Task Scheduler schema](https://learn.microsoft.com/en-us/windows/win32/taskschd/task-scheduler-schema)). The task has no time limit, keeps running on battery and runs at normal priority.
 
 ## macOS
 

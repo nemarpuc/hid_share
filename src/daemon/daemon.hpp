@@ -152,6 +152,10 @@ class Daemon final : public CaptureHandler {
     bool probe_boards_{};
     bool stopping_{};
 
+    // Whether this program starts at login; asked once, then changed by `autostart`.
+    std::atomic<bool> autostart_{};
+    std::mutex autostart_mutex_;
+
     std::atomic<bool> quitting_{};
     std::atomic<bool> finished_{};
 };

@@ -2,9 +2,11 @@
 #include "autostart.hpp"
 
 #include "paths.hpp"
+#include "process.hpp"
 
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <system_error>
 
 #ifdef _WIN32
@@ -16,15 +18,76 @@ namespace {
 
 namespace fs = std::filesystem;
 
-[[maybe_unused]] fs::path home() {
+#ifdef _WIN32
+constexpr const char* task_name = "hid_share_daemon";
+
+std::wstring widen(const std::string& text) {
+    if (text.empty())
+        return {};
+    const int size =
+        MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    std::wstring wide(static_cast<size_t>(size), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), wide.data(), size);
+    return wide;
+}
+
+std::wstring xml_escape(const std::wstring& text) {
+    std::wstring out;
+    for (const wchar_t c : text) {
+        if (c == L'&')
+            out += L"&amp;";
+        else if (c == L'<')
+            out += L"&lt;";
+        else if (c == L'>')
+            out += L"&gt;";
+        else
+            out += c;
+    }
+    return out;
+}
+
+// The task (Task Scheduler schema 1.2). The run level makes Windows start the
+// daemon elevated at logon without asking; the defaults a plain
+// `schtasks /Create /SC ONLOGON` would give are changed where they would stop
+// it: no 72-hour limit, no stop on battery, normal priority instead of below
+// normal, and a restart if it ever fails.
+std::wstring task_xml(const std::wstring& program, const std::wstring& sid) {
+    return L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n"
+           L"<Task version=\"1.2\" "
+           L"xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n"
+           L"  <RegistrationInfo><Description>hid_share daemon</Description></RegistrationInfo>\r\n"
+           L"  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>" +
+           sid +
+           L"</UserId></LogonTrigger></Triggers>\r\n"
+           L"  <Principals><Principal id=\"Author\"><UserId>" +
+           sid +
+           L"</UserId><LogonType>InteractiveToken</LogonType>"
+           L"<RunLevel>HighestAvailable</RunLevel></Principal></Principals>\r\n"
+           L"  <Settings>\r\n"
+           L"    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n"
+           L"    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n"
+           L"    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n"
+           L"    <AllowHardTerminate>true</AllowHardTerminate>\r\n"
+           L"    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd>"
+           L"<RestartOnIdle>false</RestartOnIdle></IdleSettings>\r\n"
+           L"    <Enabled>true</Enabled>\r\n"
+           L"    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n"
+           L"    <Priority>4</Priority>\r\n"
+           L"    "
+           L"<RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>\r\n"
+           L"  </Settings>\r\n"
+           L"  <Actions Context=\"Author\"><Exec><Command>" +
+           xml_escape(program) +
+           L"</Command></Exec></Actions>\r\n"
+           L"</Task>\r\n";
+}
+#else
+fs::path home() {
     const char* value = std::getenv("HOME");
     return value != nullptr ? fs::path(value) : fs::path();
 }
 
-#ifdef _WIN32
-constexpr const char* run_key = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-constexpr const char* run_value = "hid_share_daemon";
-#elif defined(__APPLE__)
+#ifdef __APPLE__
 fs::path entry() {
     return home() / "Library" / "LaunchAgents" / "io.github.nemarpuc.hid_share.plist";
 }
@@ -35,43 +98,57 @@ fs::path entry() {
     return root / "autostart" / "hid_share_daemon.desktop";
 }
 #endif
+#endif
 
 } // namespace
 
 bool autostart_enabled() {
 #ifdef _WIN32
-    HKEY key = nullptr;
-    if (RegOpenKeyExA(HKEY_CURRENT_USER, run_key, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
-        return false;
-    const bool present =
-        RegQueryValueExA(key, run_value, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
-    RegCloseKey(key);
-    return present;
+    const RunResult result = run_process({"schtasks", "/Query", "/TN", task_name}, 10000);
+    return result.started && !result.timed_out && result.exit_code == 0;
 #else
     std::error_code error;
     return fs::exists(entry(), error);
 #endif
 }
 
-std::string set_autostart(const bool on, const std::string& daemon) {
+std::string set_autostart(const bool on) {
+    const std::string program = executable_path();
+    if (program.empty())
+        return "this program's own path is unknown";
 #ifdef _WIN32
-    HKEY key = nullptr;
-    if (RegCreateKeyExA(HKEY_CURRENT_USER, run_key, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key,
-                        nullptr) != ERROR_SUCCESS)
-        return "the Run key could not be opened";
-    LONG result = ERROR_SUCCESS;
-    if (on) {
-        const std::string line = "\"" + daemon + "\"";
-        result =
-            RegSetValueExA(key, run_value, 0, REG_SZ, reinterpret_cast<const BYTE*>(line.c_str()),
-                           static_cast<DWORD>(line.size() + 1));
+    RunResult result;
+    if (!on) {
+        if (!autostart_enabled())
+            return {};
+        result = run_process({"schtasks", "/Delete", "/TN", task_name, "/F"}, 10000);
     } else {
-        result = RegDeleteValueA(key, run_value);
-        if (result == ERROR_FILE_NOT_FOUND)
-            result = ERROR_SUCCESS;
+        wchar_t buffer[MAX_PATH];
+        const DWORD length = GetModuleFileNameW(nullptr, buffer, MAX_PATH);
+        if (length == 0 || length >= MAX_PATH)
+            return "this program's own path is unknown";
+        const std::wstring xml = task_xml(std::wstring(buffer, length), widen(user_sid()));
+        // schtasks reads the task from a file in UTF-16 with a byte order mark.
+        const fs::path file = fs::path(settings_dir()) / "autostart_task.xml";
+        {
+            std::ofstream out(file, std::ios::binary | std::ios::trunc);
+            const wchar_t bom = 0xFEFF;
+            out.write(reinterpret_cast<const char*>(&bom), sizeof bom);
+            out.write(reinterpret_cast<const char*>(xml.data()),
+                      static_cast<std::streamsize>(xml.size() * sizeof(wchar_t)));
+            if (!out)
+                return file.string() + " could not be written";
+        }
+        result = run_process({"schtasks", "/Create", "/TN", task_name, "/XML", file.string(), "/F"},
+                             10000);
+        std::error_code ignored;
+        fs::remove(file, ignored);
     }
-    RegCloseKey(key);
-    return result == ERROR_SUCCESS ? std::string() : "the Run key could not be changed";
+    if (!result.started)
+        return "schtasks could not be started";
+    if (result.timed_out || result.exit_code != 0)
+        return "schtasks: " + result.output;
+    return {};
 #else
     const fs::path path = entry();
     std::error_code error;
@@ -81,6 +158,8 @@ std::string set_autostart(const bool on, const std::string& daemon) {
     }
     fs::create_directories(path.parent_path(), error);
 #ifdef __APPLE__
+    // KeepAlive with SuccessfulExit false: launchd starts it again only when it
+    // ended with an error, so `quit` stops it for good.
     const std::string text =
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
         "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
@@ -88,16 +167,17 @@ std::string set_autostart(const bool on, const std::string& daemon) {
         "<plist version=\"1.0\">\n<dict>\n"
         "  <key>Label</key><string>io.github.nemarpuc.hid_share</string>\n"
         "  <key>ProgramArguments</key><array><string>" +
-        daemon +
+        program +
         "</string></array>\n"
         "  <key>RunAtLoad</key><true/>\n"
         "  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n"
+        "  <key>ProcessType</key><string>Interactive</string>\n"
         "</dict>\n</plist>\n";
 #else
     // The Exec key quotes a path with spaces (Desktop Entry Specification, "The Exec key").
     const std::string text = "[Desktop Entry]\nType=Application\nName=hid_share daemon\n"
                              "Exec=\"" +
-                             daemon +
+                             program +
                              "\"\nTerminal=false\nNoDisplay=true\n"
                              "X-GNOME-Autostart-enabled=true\n";
 #endif

@@ -5,7 +5,9 @@
 - **Breaking:** no screen edges any more. The input moves only by a device's shortcut or its button in the window. Gone with them: placement, screen size, calibration, motion and acceleration settings, touch, the `x11`, `portal` and `layer_shell` backends (and with them Wayland, XCB, D-Bus and libei), clone mode and most of the window.
 - One keyboard backend per system, chosen for games: `evdev` on Linux (the `input` group), Raw Input plus low-level hooks on Windows, an event tap on macOS. Shortcuts are seen whatever window has the focus.
 - Zero setup: a device file needs only what differs from the defaults (a board announces `hid_share`, 1209:0001, at the fastest baud). **Add** gives a new device the next free `ctrl+alt+N`. **Set** records a shortcut by pressing it; mouse buttons 4 to 8 can be one.
-- The daemon stays up: closing the window no longer stops it, a missing permission or USB error no longer ends it (it says what to do and tries again), a second start exits quietly. New **Start the daemon at login** (XDG autostart, the Run key, a LaunchAgent).
+- The daemon stays up: closing the window no longer stops it, a missing permission or USB error no longer ends it (it says what to do and tries again), a second start exits quietly. New **Start the daemon at login** (XDG autostart, a Task Scheduler task, a LaunchAgent).
+- `hid_share_daemon` supervises itself: the worker is started again if it ends other than through `quit`, with the reason in `daemon.log`.
+- Windows: the daemon asks for administrator rights when it starts, so games run as administrator are seen and blocked too. The window and `hid_share` stay unelevated; the control pipe is per user and open to them. **Start the daemon at login** is a Task Scheduler task with the highest rights (no prompt at logon, no time limit). The control pipe no longer stops serving after a failed `CreateNamedPipe`, and a client that never sends or reads is dropped after 2 seconds.
 - Keys of an older file that this version does not use are skipped and named instead of refusing the file.
 - New end-to-end test `hid_share.daemon` (simulated board and a stand-in keyboard backend).
 
