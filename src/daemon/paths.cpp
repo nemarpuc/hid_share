@@ -65,9 +65,18 @@ fs::path user_directory() {
 }
 
 #if defined(_WIN32)
+bool is_link(const fs::path& path) {
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES &&
+           (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+}
+
 bool writable_directory(const fs::path& directory) {
     std::error_code error;
     fs::create_directories(directory, error);
+    // Nothing is written through a link (a junction made by someone else).
+    if (is_link(directory))
+        return false;
     const fs::path probe = directory / ".write_test";
     {
         std::ofstream file(probe, std::ios::binary | std::ios::trunc);
@@ -166,9 +175,7 @@ std::string unsafe_settings_reason() {
         return {};
     const fs::path folder(settings_dir());
     for (const fs::path& each : {folder, folder / "device"}) {
-        const DWORD attributes = GetFileAttributesW(each.c_str());
-        if (attributes != INVALID_FILE_ATTRIBUTES &&
-            (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        if (is_link(each))
             return each.string() + " is a link to another folder; as administrator the daemon "
                                    "does not write through it. Make it a plain folder.";
     }
