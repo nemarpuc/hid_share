@@ -4,12 +4,12 @@ target_compile_definitions(hid_share_daemon PRIVATE
   HID_SHARE_VERSION="${PROJECT_VERSION}")
 hid_share_warnings(hid_share_daemon)
 if(WIN32)
-  # No console window: the daemon runs in the background. The manifest makes
-  # Windows ask for administrator rights when it starts (MSVC merges it).
+  # No console window: the daemon runs in the background. Its manifest makes
+  # Windows ask for administrator rights when it starts (docs/PLATFORMS.md).
   set_target_properties(hid_share_daemon PROPERTIES WIN32_EXECUTABLE ON)
-  target_sources(hid_share_daemon PRIVATE hid_share_daemon/hid_share_daemon.manifest)
   if(MSVC)
-    target_link_options(hid_share_daemon PRIVATE /ENTRY:mainCRTStartup)
+    target_link_options(hid_share_daemon PRIVATE /ENTRY:mainCRTStartup
+                                                 "/MANIFESTUAC:level='requireAdministrator'")
   else()
     target_link_options(hid_share_daemon PRIVATE -mwindows)
   endif()
