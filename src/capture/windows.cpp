@@ -12,12 +12,12 @@
 // with higher rights (User Interface Privilege Isolation): for a game started as
 // administrator, start hid_share as administrator too.
 #include "capture.hpp"
+#include "held.hpp"
 
 #include <windows.h>
 
 #include <array>
 #include <atomic>
-#include <bitset>
 #include <mutex>
 #include <vector>
 
@@ -171,10 +171,8 @@ class WindowsCapture final : public Capture {
     bool grab() override {
         if (grabbed_)
             return true;
-        // A key or button held now was pressed on the computer: its release
-        // goes to the computer too, or it would stay held there.
-        pass_keys_ = held_keys_;
-        pass_buttons_ = held_buttons_;
+        keys_.begin_grab();
+        buttons_.begin_grab();
         // The cursor waits in the middle of the primary screen, so a move is
         // never cut short by a screen edge; it goes back where it was after.
         GetCursorPos(&before_);
@@ -258,35 +256,31 @@ class WindowsCapture final : public Capture {
     static bool ime_toggle(const DWORD vk) noexcept { return vk >= 0xF0 && vk <= 0xF4; }
 
     void tap(const unsigned code, const bool grabbed) {
-        if (code == 0 || code >= held_keys_.size())
+        if (code == 0)
             return;
-        held_keys_[code] = false;
+        keys_.forget(code);
         on_key_code(code, true, grabbed);
         on_key_code(code, false, grabbed);
     }
 
     // A key seen by Raw Input or a hook. Repeats are dropped: only changes count.
     void on_key_code(const unsigned code, const bool down, const bool grabbed) {
-        if (code == 0 || code >= held_keys_.size() || held_keys_[code] == down)
+        if (!keys_.change(code, down))
             return;
-        held_keys_[code] = down;
         HidKey key;
         if (evdev_to_hid(code, key))
             handler_->key(key, down, grabbed);
     }
 
     void on_button(const unsigned button, const bool down, const bool grabbed) {
-        if (button == 0 || button >= held_buttons_.size() || held_buttons_[button] == down)
+        if (button == 0 || buttons_.down(button) == down)
             return;
-        if (!grabbed && grabbed_) {
-            // As for keys: a release queued before the switch (the click on the
-            // window's switch button), not a removed hook.
-            if (!down && pass_buttons_[button])
-                pass_buttons_[button] = false;
-            else
-                static_cast<void>(hook());
-        }
-        held_buttons_[button] = down;
+        // Raw Input saw it while the input is taken: either a release queued
+        // before the switch, or Windows removed the hook.
+        if (!grabbed && grabbed_ && !buttons_.queued_release(button, down))
+            static_cast<void>(hook());
+        if (!buttons_.change(button, down))
+            return;
         handler_->button(button, down, grabbed);
     }
 
@@ -312,14 +306,9 @@ class WindowsCapture final : public Capture {
                     tap(code, false);
                 return;
             }
-            if (grabbed_ && code != 0 && code < held_keys_.size() && held_keys_[code] != down) {
-                // A release Windows queued before the switch: it reached the
-                // computer already, so the hook must not let the next one through.
-                if (!down && pass_keys_[code])
-                    pass_keys_[code] = false;
-                else
-                    static_cast<void>(hook());
-            }
+            if (grabbed_ && code != 0 && keys_.down(code) != down &&
+                !keys_.queued_release(code, down))
+                static_cast<void>(hook());
             on_key_code(code, down, false);
         } else if (input.header.dwType == RIM_TYPEMOUSE) {
             const USHORT flags = input.data.mouse.usButtonFlags;
@@ -357,25 +346,20 @@ class WindowsCapture final : public Capture {
     bool on_mouse(const WPARAM message, const MSLLHOOKSTRUCT& info) {
         if (!grabbed_)
             return false;
-        // What another program injected (this one's SetCursorPos included) is
-        // swallowed, never sent: the parked cursor stays put.
-        if ((info.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0)
-            return true;
+        // A move another program injected is swallowed and not sent: the parked
+        // cursor stays put. Its clicks and wheel are the device's, as mouse
+        // software (button remapping) sends them that way.
+        const bool injected = (info.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0;
         const auto press = [&](const unsigned button, const bool down) {
-            if (button < pass_buttons_.size() && pass_buttons_[button]) {
-                pass_buttons_[button] = false;
-                // The release of a button held before the switch belongs to the computer.
-                if (!down) {
-                    held_buttons_[button] = false;
-                    return false;
-                }
-                // A press: its release was missed, and this one is the device's.
-            }
+            if (buttons_.computer_release(button, down))
+                return false;
             on_button(button, down, true);
             return true;
         };
         switch (message) {
         case WM_MOUSEMOVE: {
+            if (injected)
+                return true;
             const int dx = info.pt.x - parked_.x;
             const int dy = info.pt.y - parked_.y;
             if (dx != 0 || dy != 0)
@@ -420,13 +404,8 @@ class WindowsCapture final : public Capture {
                 tap(code, true);
             return true;
         }
-        if (code < pass_keys_.size() && pass_keys_[code]) {
-            pass_keys_[code] = false;
-            if (!down) {
-                held_keys_[code] = false;
-                return false;
-            }
-        }
+        if (keys_.computer_release(code, down))
+            return false;
         on_key_code(code, down, true);
         return true;
     }
@@ -456,10 +435,8 @@ class WindowsCapture final : public Capture {
     std::atomic<bool> grabbed_{};
     POINT parked_{};
     POINT before_{};
-    std::bitset<256> held_keys_{};
-    std::bitset<256> pass_keys_{};
-    std::bitset<9> held_buttons_{};
-    std::bitset<9> pass_buttons_{};
+    Held<256> keys_;
+    Held<9> buttons_;
     std::mutex mutex_;
     std::vector<std::function<void()>> tasks_;
 };

@@ -1,7 +1,19 @@
 add_executable(hid_share_tests test_core.cpp)
-target_include_directories(hid_share_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_include_directories(hid_share_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
+                                                   "${PROJECT_SOURCE_DIR}/src/capture")
 target_link_libraries(hid_share_tests PRIVATE hid_share_core)
 add_test(NAME hid_share.core COMMAND hid_share_tests)
+
+# What each system does for real: the control endpoint everywhere; on Windows also the
+# tray icon's clicks and the keyboard and mouse backend, with input made by SendInput.
+add_executable(hid_share_platform_tests test_platform.cpp)
+target_include_directories(hid_share_platform_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(hid_share_platform_tests PRIVATE hid_share_control hid_share_tray
+                                                       hid_share_capture)
+if(WIN32)
+  target_link_libraries(hid_share_platform_tests PRIVATE user32)
+endif()
+add_test(NAME hid_share.platform COMMAND hid_share_platform_tests)
 
 # The adb program, and the settings folder and state file. This one links libaoahid, whose
 # DLL is not next to the test on Windows, so it is built elsewhere only.

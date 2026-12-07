@@ -246,33 +246,3 @@ TEST_CASE("shortcuts move the input, and a learned one is saved") {
     fake_board_stop();
     std::filesystem::remove_all(folder);
 }
-
-TEST_CASE("the control endpoint answers a status while a slow command runs") {
-    const std::string folder =
-        (std::filesystem::temp_directory_path() / ("hid_share_control_" + std::to_string(getpid())))
-            .string();
-    std::filesystem::create_directories(folder);
-    std::filesystem::permissions(folder, std::filesystem::perms::owner_all);
-    setenv("XDG_RUNTIME_DIR", folder.c_str(), 1);
-    ControlServer server;
-    REQUIRE(server
-                .start([](const std::string& line) {
-                    if (line == "slow")
-                        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-                    return line == "status" ? std::string("protocol=4\nstate=pc\n") : "ok";
-                })
-                .empty());
-    std::string slow;
-    std::thread waiting([&] { CHECK(control_request("slow", slow)); });
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    const auto before = std::chrono::steady_clock::now();
-    std::string status;
-    REQUIRE(control_request("status", status));
-    CHECK(std::chrono::steady_clock::now() - before < std::chrono::milliseconds(500));
-    // The answer is exactly what the handler gave: the NUL that ends it is not kept.
-    CHECK(status == "protocol=4\nstate=pc\n");
-    waiting.join();
-    CHECK(slow == "ok");
-    server.stop();
-    std::filesystem::remove_all(folder);
-}

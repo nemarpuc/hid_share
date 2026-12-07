@@ -309,12 +309,30 @@ void ControlServer::stop() {
 
 bool control_request(const std::string& line, std::string& answer) {
     const std::string name = control_endpoint();
-    if (!WaitNamedPipeA(name.c_str(), 2000))
+    if (name.empty())
         return false;
-    const HANDLE pipe = CreateFileA(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                                    OPEN_EXISTING, 0, nullptr);
-    if (pipe == INVALID_HANDLE_VALUE)
-        return false;
+    // Every instance of the pipe may be taken by other requests (busy), and
+    // just after one is taken the next is not there yet (not found): both are
+    // waited out. Only a pipe that stays missing means no daemon runs.
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    int missing = 0;
+    const ULONGLONG give_up = GetTickCount64() + 3000;
+    for (;;) {
+        pipe = CreateFileA(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0,
+                           nullptr);
+        if (pipe != INVALID_HANDLE_VALUE)
+            break;
+        const DWORD error = GetLastError();
+        if (GetTickCount64() >= give_up)
+            return false;
+        if (error == ERROR_PIPE_BUSY) {
+            WaitNamedPipeA(name.c_str(), 250);
+        } else if (error == ERROR_FILE_NOT_FOUND && ++missing < 5) {
+            Sleep(10);
+        } else {
+            return false;
+        }
+    }
     const std::string message = line + "\n";
     DWORD wrote = 0;
     WriteFile(pipe, message.data(), static_cast<DWORD>(message.size()), &wrote, nullptr);

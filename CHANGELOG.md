@@ -5,6 +5,9 @@
 - Windows: with display scaling above 100 % the mouse on the device drifted to the right and down on every move: the daemon now uses real pixels (per-monitor DPI aware), as the mouse hook does.
 - Windows: after switching with the window's button, the first click on the device could stay held there (its release went to the computer). A release Windows had queued before the switch no longer marks the next one as the computer's.
 - Windows tray icon: a left click opened the window twice, and the right-click menu came back once closed. Clicking it while the window is open brings that window to the front.
+- Windows: a request made while another was being served could find no free pipe and report that the daemon was not running (the window then showed it stopped for a moment). The client now waits for a free pipe.
+- Windows: clicks and the wheel that mouse software injects (button remapping) reach the device instead of being dropped; injected moves are still ignored.
+- Tests that run on a real Windows desktop in CI: the tray's clicks, the keyboard and mouse backend through SendInput, and the control pipe under load; CI also starts the real daemon on every system and times its answers.
 - The window: a quick click (a touchpad tap) took effect up to half a second late; the frames after any input are now drawn at once.
 
 ## 0.8.3 - 2026-12-07

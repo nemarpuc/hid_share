@@ -205,3 +205,24 @@ jobs:
             echo "::error::status succeeded without a daemon"; exit 1
           fi
           grep -q "not running" out.txt
+          # The real daemon (with its tray icon where the system has one): it
+          # answers, ten requests take well under a second each, and quit stops it.
+          "$out/hid_share_daemon$exe" > daemon_out.txt 2>&1 &
+          daemon=$!
+          for i in $(seq 1 100); do
+            if "$out/hid_share$exe" status > status.txt 2>&1; then break; fi
+            sleep 0.2
+          done
+          grep -q "protocol=" status.txt || { cat status.txt daemon_out.txt; echo "::error::the daemon did not answer"; exit 1; }
+          start=$(date +%s%N)
+          for i in $(seq 1 10); do "$out/hid_share$exe" status > /dev/null; done
+          took=$(( ($(date +%s%N) - start) / 1000000 ))
+          echo "10 status requests: ${took} ms"
+          if [ "$took" -gt 5000 ]; then echo "::error::status requests are slow (${took} ms for 10)"; exit 1; fi
+          cat status.txt
+          "$out/hid_share$exe" quit
+          for i in $(seq 1 50); do
+            if ! kill -0 "$daemon" 2> /dev/null; then break; fi
+            sleep 0.2
+          done
+          if kill -0 "$daemon" 2> /dev/null; then echo "::error::the daemon did not stop on quit"; exit 1; fi
