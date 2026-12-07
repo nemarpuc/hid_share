@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.4 - 2026-12-07
 
 - Windows: with display scaling above 100 % the mouse on the device drifted to the right and down on every move: the daemon now uses real pixels (per-monitor DPI aware), as the mouse hook does.
 - Windows: after switching with the window's button, the first click on the device could stay held there (its release went to the computer). A release Windows had queued before the switch no longer marks the next one as the computer's.
