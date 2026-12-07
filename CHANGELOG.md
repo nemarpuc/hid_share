@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Windows: with display scaling above 100 % the mouse on the device drifted to the right and down on every move: the daemon now uses real pixels (per-monitor DPI aware), as the mouse hook does.
+- Windows: after switching with the window's button, the first click on the device could stay held there (its release went to the computer). A release Windows had queued before the switch no longer marks the next one as the computer's.
+- Windows tray icon: a left click opened the window twice, and the right-click menu came back once closed. Clicking it while the window is open brings that window to the front.
+- The window: a quick click (a touchpad tap) took effect up to half a second late; the frames after any input are now drawn at once.
+
 ## 0.8.3 - 2026-12-07
 
 - Windows: every request to the daemon took 2 seconds, so the window froze and commands such as **Add** or a switch seemed not to work. The pipe has no half-close: the client waited for the end of the answer while the daemon waited for the client to close. An answer now ends with a NUL byte (on every system).

@@ -48,7 +48,9 @@ HICON make_icon() {
     if (colour == nullptr)
         return LoadIconW(nullptr, reinterpret_cast<LPCWSTR>(IDI_APPLICATION));
     std::copy(pixels.begin(), pixels.end(), static_cast<uint32_t*>(bits));
-    const HBITMAP mask = CreateBitmap(size, size, 1, 1, nullptr);
+    // The mask is all zeros: the alpha channel says what shows.
+    const std::vector<uint8_t> zeros(static_cast<size_t>((size + 15) / 16 * 2 * size), 0);
+    const HBITMAP mask = CreateBitmap(size, size, 1, 1, zeros.data());
     ICONINFO info{};
     info.fIcon = TRUE;
     info.hbmColor = colour;
@@ -103,16 +105,18 @@ void show_menu(const HWND window) {
 LRESULT CALLBACK window_proc(const HWND window, const UINT message, const WPARAM wparam,
                              const LPARAM lparam) {
     if (message == tray_message) {
-        // NOTIFYICON_VERSION_4: the event is in the low word of lparam.
+        // NOTIFYICON_VERSION_4: the event is in the low word of lparam. A left
+        // click comes as WM_LBUTTONDOWN, WM_LBUTTONUP and then NIN_SELECT, a
+        // right click as WM_RBUTTONDOWN, WM_RBUTTONUP and then WM_CONTEXTMENU:
+        // only the last of each is acted on, or the window would be opened
+        // twice and the menu shown again once it closed.
         switch (LOWORD(lparam)) {
         case NIN_SELECT:
         case NIN_KEYSELECT:
-        case WM_LBUTTONUP:
             if (g_actions->open)
                 g_actions->open();
             break;
         case WM_CONTEXTMENU:
-        case WM_RBUTTONUP:
             show_menu(window);
             break;
         default:

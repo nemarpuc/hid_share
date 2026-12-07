@@ -250,6 +250,15 @@ void open_window() {
     const std::filesystem::path folder =
         std::filesystem::path(hids::executable_path()).parent_path();
 #ifdef _WIN32
+    // The window is open already: brought to the front from here, since the
+    // click on the icon lets this process take the foreground.
+    if (const HWND open = FindWindowW(L"GLFW30", L"hid_share")) {
+        ShowWindow(open, IsIconic(open) ? SW_RESTORE : SW_SHOW);
+        SetForegroundWindow(open);
+        return;
+    }
+    // Explorer starts it, so it may take the foreground in its turn.
+    AllowSetForegroundWindow(ASFW_ANY);
     const std::filesystem::path gui = folder / "hid_share_gui.exe";
     char windows[MAX_PATH];
     const UINT length = GetWindowsDirectoryA(windows, MAX_PATH);
@@ -298,7 +307,28 @@ int with_tray(const std::function<int()>& supervise_fn) {
 
 } // namespace
 
+#ifdef _WIN32
+// Per-monitor DPI aware, so screen positions are real pixels everywhere: the
+// mouse hook reports them so, and in a process Windows scales, the parked
+// cursor's position would be scaled too and every move read off by the
+// difference. Windows 10 1703 and later; older ones keep system awareness.
+static void use_real_pixels() {
+    using SetContext = BOOL(WINAPI*)(HANDLE);
+    if (const HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
+        const auto set = reinterpret_cast<SetContext>(
+            reinterpret_cast<void*>(GetProcAddress(user32, "SetProcessDpiAwarenessContext")));
+        // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+        if (set != nullptr && set(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4))))
+            return;
+    }
+    SetProcessDPIAware();
+}
+#endif
+
 int main(const int argc, char** argv) {
+#ifdef _WIN32
+    use_real_pixels();
+#endif
     if (argc > 1 && (std::strcmp(argv[1], "--version") == 0 || std::strcmp(argv[1], "-V") == 0)) {
         std::puts("hid_share_daemon " HID_SHARE_VERSION);
         return 0;

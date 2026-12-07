@@ -34,7 +34,7 @@ bool first_instance() {
     static_cast<void>(CreateMutexA(nullptr, FALSE, "Local\\hid_share_gui"));
     if (GetLastError() != ERROR_ALREADY_EXISTS)
         return true;
-    if (const HWND open = FindWindowW(nullptr, L"hid_share")) {
+    if (const HWND open = FindWindowW(L"GLFW30", L"hid_share")) {
         ShowWindow(open, IsIconic(open) ? SW_RESTORE : SW_SHOW);
         SetForegroundWindow(open);
     }
@@ -45,6 +45,19 @@ bool first_instance() {
     // Kept open (and locked) until the process ends.
     return fd < 0 || flock(fd, LOCK_EX | LOCK_NB) == 0;
 #endif
+}
+
+// Whether this frame took any mouse or keyboard input.
+bool had_input() {
+    const ImGuiIO& io = ImGui::GetIO();
+    if (io.MouseDelta.x != 0.0F || io.MouseDelta.y != 0.0F || io.MouseWheel != 0.0F ||
+        io.MouseWheelH != 0.0F || !io.InputQueueCharacters.empty() || ImGui::IsAnyItemActive())
+        return true;
+    for (int button = 0; button < ImGuiMouseButton_COUNT; ++button) {
+        if (io.MouseDown[button] || io.MouseReleased[button])
+            return true;
+    }
+    return false;
 }
 
 } // namespace
@@ -90,13 +103,19 @@ int main() {
     app.program_dir = gui::program_directory();
     // Nothing to set up: the daemon is started when it is not running.
     bool asked = false;
+    // Frames still to draw without waiting for an event.
+    int busy = 0;
 
     while (glfwWindowShouldClose(window) == GLFW_FALSE) {
         // The talker wakes the loop when the daemon has answered.
-        if (glfwGetWindowAttrib(window, GLFW_ICONIFIED) == GLFW_TRUE)
+        if (busy > 0) {
+            --busy;
+            glfwPollEvents();
+        } else if (glfwGetWindowAttrib(window, GLFW_ICONIFIED) == GLFW_TRUE) {
             glfwWaitEvents();
-        else
+        } else {
             glfwWaitEventsTimeout(0.5);
+        }
         const double now = glfwGetTime();
         hids::reap_detached();
         gui::update(app, now);
@@ -110,6 +129,12 @@ int main() {
         ImGui::NewFrame();
         gui::draw(app, now);
         ImGui::Render();
+        // A quick click comes as press and release together; Dear ImGui takes
+        // them one frame each, and what a click changed shows a frame later.
+        // So after any input the next frames are drawn at once, not at the
+        // next event, which may be half a second away.
+        if (had_input())
+            busy = 3;
         int width = 0;
         int height = 0;
         glfwGetFramebufferSize(window, &width, &height);

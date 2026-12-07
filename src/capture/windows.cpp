@@ -278,8 +278,14 @@ class WindowsCapture final : public Capture {
     void on_button(const unsigned button, const bool down, const bool grabbed) {
         if (button == 0 || button >= held_buttons_.size() || held_buttons_[button] == down)
             return;
-        if (!grabbed && grabbed_)
-            static_cast<void>(hook());
+        if (!grabbed && grabbed_) {
+            // As for keys: a release queued before the switch (the click on the
+            // window's switch button), not a removed hook.
+            if (!down && pass_buttons_[button])
+                pass_buttons_[button] = false;
+            else
+                static_cast<void>(hook());
+        }
         held_buttons_[button] = down;
         handler_->button(button, down, grabbed);
     }
@@ -306,8 +312,14 @@ class WindowsCapture final : public Capture {
                     tap(code, false);
                 return;
             }
-            if (grabbed_ && code != 0 && code < held_keys_.size() && held_keys_[code] != down)
-                static_cast<void>(hook());
+            if (grabbed_ && code != 0 && code < held_keys_.size() && held_keys_[code] != down) {
+                // A release Windows queued before the switch: it reached the
+                // computer already, so the hook must not let the next one through.
+                if (!down && pass_keys_[code])
+                    pass_keys_[code] = false;
+                else
+                    static_cast<void>(hook());
+            }
             on_key_code(code, down, false);
         } else if (input.header.dwType == RIM_TYPEMOUSE) {
             const USHORT flags = input.data.mouse.usButtonFlags;
@@ -350,11 +362,14 @@ class WindowsCapture final : public Capture {
         if ((info.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0)
             return true;
         const auto press = [&](const unsigned button, const bool down) {
-            // The release of a button held before the switch belongs to the computer.
-            if (!down && button < pass_buttons_.size() && pass_buttons_[button]) {
+            if (button < pass_buttons_.size() && pass_buttons_[button]) {
                 pass_buttons_[button] = false;
-                held_buttons_[button] = false;
-                return false;
+                // The release of a button held before the switch belongs to the computer.
+                if (!down) {
+                    held_buttons_[button] = false;
+                    return false;
+                }
+                // A press: its release was missed, and this one is the device's.
             }
             on_button(button, down, true);
             return true;
@@ -405,10 +420,12 @@ class WindowsCapture final : public Capture {
                 tap(code, true);
             return true;
         }
-        if (!down && code < pass_keys_.size() && pass_keys_[code]) {
+        if (code < pass_keys_.size() && pass_keys_[code]) {
             pass_keys_[code] = false;
-            held_keys_[code] = false;
-            return false;
+            if (!down) {
+                held_keys_[code] = false;
+                return false;
+            }
         }
         on_key_code(code, down, true);
         return true;
