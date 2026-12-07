@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.3 - 2026-12-07
 
 - Windows: every request to the daemon took 2 seconds, so the window froze and commands such as **Add** or a switch seemed not to work. The pipe has no half-close: the client waited for the end of the answer while the daemon waited for the client to close. An answer now ends with a NUL byte (on every system).
 - The daemon answers each request on a thread of its own, so `status` is never held up by a slow command (a rescan); the window talks to the daemon on a thread of its own and never waits for it.

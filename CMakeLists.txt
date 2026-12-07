@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(hid_share VERSION 0.8.2 LANGUAGES C CXX)
+project(hid_share VERSION 0.8.3 LANGUAGES C CXX)
 if(APPLE)
   # The menu bar icon (src/tray/macos.mm).
   enable_language(OBJCXX)
