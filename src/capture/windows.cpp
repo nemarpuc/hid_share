@@ -8,6 +8,12 @@
 // have taken it. The hooks are installed afresh on every switch, so one that
 // Windows removed (LowLevelHooksTimeout) is back the next time.
 //
+// Raw Input still sees what the hooks swallow, and may see it before the hook
+// does, so while a device has the input only the hooks report. Raw Input then
+// serves two things: a release Windows had queued before the switch (it went
+// to the computer), and noticing a hook that Windows removed: an event the
+// hooks did not see within a moment puts them back.
+//
 // Windows does not let a program see or block the input of a program that runs
 // with higher rights (User Interface Privilege Isolation): for a game started as
 // administrator, start hid_share as administrator too.
@@ -25,6 +31,7 @@ namespace hids {
 namespace {
 
 constexpr UINT task_message = WM_APP + 1;
+constexpr UINT_PTR check_timer = 1;
 
 // A PS/2 set-1 scan code to the Linux key code the key map takes. The plain
 // codes are the same numbers; the E0-prefixed ones are listed.
@@ -173,6 +180,7 @@ class WindowsCapture final : public Capture {
             return true;
         keys_.begin_grab();
         buttons_.begin_grab();
+        grab_time_ = GetTickCount();
         // The cursor waits in the middle of the primary screen, so a move is
         // never cut short by a screen edge; it goes back where it was after.
         GetCursorPos(&before_);
@@ -189,6 +197,10 @@ class WindowsCapture final : public Capture {
     void release() override {
         if (!grabbed_)
             return;
+        if (timer_) {
+            KillTimer(window_, check_timer);
+            timer_ = false;
+        }
         grabbed_ = false;
         unhook();
         SetCursorPos(before_.x, before_.y);
@@ -273,15 +285,30 @@ class WindowsCapture final : public Capture {
     }
 
     void on_button(const unsigned button, const bool down, const bool grabbed) {
-        if (button == 0 || buttons_.down(button) == down)
-            return;
-        // Raw Input saw it while the input is taken: either a release queued
-        // before the switch, or Windows removed the hook.
-        if (!grabbed && grabbed_ && !buttons_.queued_release(button, down))
-            static_cast<void>(hook());
         if (!buttons_.change(button, down))
             return;
         handler_->button(button, down, grabbed);
+    }
+
+    // Raw Input saw an event while a device has the input. The hooks should see
+    // it too, before or just after; if they have not within a moment, Windows
+    // removed them, and they are put back.
+    void noticed_raw() {
+        raw_tick_ = GetTickCount64();
+        if (!timer_)
+            timer_ = SetTimer(window_, check_timer, 250, nullptr) != 0;
+    }
+
+    void check_hooks() {
+        KillTimer(window_, check_timer);
+        timer_ = false;
+        if (grabbed_ && last_hook_ < raw_tick_)
+            static_cast<void>(hook());
+    }
+
+    // Whether the WM_INPUT being handled was made before the input was taken.
+    [[nodiscard]] bool before_grab() const {
+        return static_cast<LONG>(static_cast<DWORD>(GetMessageTime()) - grab_time_) < 0;
     }
 
     void on_raw(const HRAWINPUT handle) {
@@ -290,12 +317,7 @@ class WindowsCapture final : public Capture {
         if (GetRawInputData(handle, RID_INPUT, &input, &size, sizeof(RAWINPUTHEADER)) ==
             static_cast<UINT>(-1))
             return;
-        // While a device has the input the hooks swallow every event before Raw
-        // Input sees it, and report it themselves. An event that still arrives
-        // here (other than a release let through to the computer, which the hook
-        // has counted already) means Windows removed a hook that took too long
-        // (LowLevelHooksTimeout): the hooks are put back, and the event is seen
-        // as the computer's, so a shortcut still works.
+        // While a device has the input the hooks report (see the top).
         if (input.header.dwType == RIM_TYPEKEYBOARD) {
             const RAWKEYBOARD& key = input.data.keyboard;
             const bool down = (key.Flags & RI_KEY_BREAK) == 0;
@@ -306,9 +328,13 @@ class WindowsCapture final : public Capture {
                     tap(code, false);
                 return;
             }
-            if (grabbed_ && code != 0 && keys_.down(code) != down &&
-                !keys_.queued_release(code, down))
-                static_cast<void>(hook());
+            if (grabbed_) {
+                if (before_grab() && keys_.queued_release(code, down))
+                    on_key_code(code, false, false);
+                else
+                    noticed_raw();
+                return;
+            }
             on_key_code(code, down, false);
         } else if (input.header.dwType == RIM_TYPEMOUSE) {
             const USHORT flags = input.data.mouse.usButtonFlags;
@@ -327,11 +353,18 @@ class WindowsCapture final : public Capture {
                       static_cast<USHORT>(RI_MOUSE_BUTTON_5_UP)}};
             // Raw Input numbers left, right, middle; HID does the same.
             for (size_t index = 0; index < pairs.size(); ++index) {
-                if ((flags & pairs[index].first) != 0)
-                    on_button(static_cast<unsigned>(index + 1), true, false);
-                if ((flags & pairs[index].second) != 0)
-                    on_button(static_cast<unsigned>(index + 1), false, false);
+                const auto button = static_cast<unsigned>(index + 1);
+                if ((flags & pairs[index].first) != 0 && !grabbed_)
+                    on_button(button, true, false);
+                if ((flags & pairs[index].second) != 0) {
+                    if (!grabbed_)
+                        on_button(button, false, false);
+                    else if (before_grab() && buttons_.queued_release(button, false))
+                        on_button(button, false, false);
+                }
             }
+            if (grabbed_)
+                noticed_raw();
         }
     }
 
@@ -339,6 +372,10 @@ class WindowsCapture final : public Capture {
                                         const LPARAM lparam) {
         if (message == WM_INPUT && instance_ != nullptr)
             instance_->on_raw(reinterpret_cast<HRAWINPUT>(lparam));
+        if (message == WM_TIMER && wparam == check_timer && instance_ != nullptr) {
+            instance_->check_hooks();
+            return 0;
+        }
         return DefWindowProcA(window, message, wparam, lparam);
     }
 
@@ -354,8 +391,11 @@ class WindowsCapture final : public Capture {
             return true;
         const bool injected = (info.flags & LLMHF_INJECTED) != 0;
         const auto press = [&](const unsigned button, const bool down) {
-            if (buttons_.computer_release(button, down))
+            // The release of a button pressed before the switch: the computer's.
+            if (buttons_.computer_release(button, down)) {
+                on_button(button, false, false);
                 return false;
+            }
             on_button(button, down, true);
             return true;
         };
@@ -397,23 +437,31 @@ class WindowsCapture final : public Capture {
             return false;
         // What another program injected goes on to Windows, except media keys:
         // those drivers inject them, and they belong to the device too.
-        if ((info.flags & LLKHF_INJECTED) != 0 && !media_vk(info.vkCode))
-            return false;
         const bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
         const unsigned code =
             linux_code(info.scanCode, (info.flags & LLKHF_EXTENDED) != 0, info.vkCode);
+        if ((info.flags & LLKHF_INJECTED) != 0 && !media_vk(info.vkCode)) {
+            // Seen as the computer's, as when the computer has the input.
+            if (!ime_toggle(info.vkCode))
+                on_key_code(code, down, false);
+            return false;
+        }
         if (ime_toggle(info.vkCode)) {
             if (down)
                 tap(code, true);
             return true;
         }
-        if (keys_.computer_release(code, down))
+        if (keys_.computer_release(code, down)) {
+            on_key_code(code, false, false);
             return false;
+        }
         on_key_code(code, down, true);
         return true;
     }
 
     static LRESULT CALLBACK mouse_proc(const int code, const WPARAM wparam, const LPARAM lparam) {
+        if (code == HC_ACTION && instance_ != nullptr)
+            instance_->last_hook_ = GetTickCount64();
         if (code == HC_ACTION && instance_ != nullptr &&
             instance_->on_mouse(wparam, *reinterpret_cast<const MSLLHOOKSTRUCT*>(lparam)))
             return 1;
@@ -422,6 +470,8 @@ class WindowsCapture final : public Capture {
 
     static LRESULT CALLBACK keyboard_proc(const int code, const WPARAM wparam,
                                           const LPARAM lparam) {
+        if (code == HC_ACTION && instance_ != nullptr)
+            instance_->last_hook_ = GetTickCount64();
         if (code == HC_ACTION && instance_ != nullptr &&
             instance_->on_key(wparam, *reinterpret_cast<const KBDLLHOOKSTRUCT*>(lparam)))
             return 1;
@@ -440,6 +490,11 @@ class WindowsCapture final : public Capture {
     POINT before_{};
     Held<256> keys_;
     Held<9> buttons_;
+    // When the input was taken (GetTickCount), and the hook check's state.
+    DWORD grab_time_{};
+    ULONGLONG last_hook_{};
+    ULONGLONG raw_tick_{};
+    bool timer_{};
     std::mutex mutex_;
     std::vector<std::function<void()>> tasks_;
 };

@@ -144,8 +144,9 @@ TEST_CASE("what is held when the input is taken is released to the computer") {
     CHECK_FALSE(held.change(0, true)); // never a button
     CHECK_FALSE(held.change(9, true)); // out of range
     held.begin_grab();
-    // The hook catches the release: it goes to the computer.
+    // The hook catches the release: it goes to the computer and is reported once.
     CHECK(held.computer_release(1, false));
+    CHECK(held.change(1, false));
     CHECK_FALSE(held.down(1));
     // The next click is the device's.
     CHECK_FALSE(held.computer_release(1, true));
@@ -158,7 +159,7 @@ TEST_CASE("a release queued before the switch does not hand the next one to the 
     Held<9> held;
     CHECK(held.change(1, true));
     held.begin_grab();
-    // The release came by the watching path, queued before the hook was there.
+    // The release came by the watching path, made before the input was taken.
     CHECK(held.queued_release(1, false));
     CHECK(held.change(1, false));
     // The next click, caught by the hook, is the device's: press and release.
@@ -166,18 +167,19 @@ TEST_CASE("a release queued before the switch does not hand the next one to the 
     CHECK(held.change(1, true));
     CHECK_FALSE(held.computer_release(1, false));
     CHECK(held.change(1, false));
-    // A press that comes by the watching path means the hook was removed.
-    CHECK_FALSE(held.queued_release(1, true));
+    CHECK_FALSE(held.queued_release(1, false));
 }
 
 TEST_CASE("a press caught after a missed release belongs to the device") {
     Held<256> held;
     CHECK(held.change(30, true));
     held.begin_grab();
-    // The release was never seen; the next press is the device's, and so is
+    // The release was never seen: the next press is the device's, and so is
     // its release.
     CHECK_FALSE(held.computer_release(30, true));
+    CHECK(held.change(30, true));
     CHECK_FALSE(held.computer_release(30, false));
+    CHECK(held.change(30, false));
     // Nothing was held at the switch: nothing goes to the computer.
     CHECK_FALSE(held.computer_release(31, false));
     CHECK_FALSE(held.queued_release(31, false));

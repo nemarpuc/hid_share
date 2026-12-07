@@ -31,24 +31,24 @@ template <size_t N> class Held {
     void begin_grab() { pass_ = held_; }
 
     // An event the hook caught while the input is taken. True when it is the
-    // release of something pressed before, which is let through to the
-    // computer (and is no longer held). A press means that release was missed:
-    // this press, and what follows, is the device's.
+    // release of something pressed before: it is let through to the computer,
+    // and reported as the computer's (change() then clears it). A press means
+    // that release was missed: it is no longer held, and this press, and what
+    // follows, is the device's.
     bool computer_release(const size_t index, const bool down) {
         if (index >= N || !pass_[index])
             return false;
         pass_[index] = false;
-        if (down)
-            return false;
+        if (!down)
+            return true;
         held_[index] = false;
-        return true;
+        return false;
     }
 
-    // An event that came by the watching path while the input is taken, which
-    // the hook should have caught. True when it is the release of something
-    // pressed before, that the system had queued before the hook was there
-    // (the click on the window's switch button): it reached the computer.
-    // False means the system removed the hook.
+    // A release that came by the watching path while the input is taken, made
+    // before the input was taken (Windows had queued it: the click on the
+    // window's switch button). True when it is the release of something pressed
+    // before: it reached the computer, and is reported as the computer's.
     bool queued_release(const size_t index, const bool down) {
         if (down || index >= N || !pass_[index])
             return false;

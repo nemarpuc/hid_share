@@ -338,9 +338,13 @@ TEST_CASE("Windows capture: shortcuts are seen, and a grab takes clicks and keep
     CHECK(parked.y == GetSystemMetrics(SM_CYSCREEN) / 2);
     recorder.clear();
     send_mouse(MOUSEEVENTF_LEFTUP);
+    events = recorder.wait(1);
     std::this_thread::sleep_for(milliseconds(300));
-    INFO(describe(recorder.wait(0)));
-    CHECK(recorder.wait(0).empty());
+    events = recorder.wait(1);
+    INFO(describe(events));
+    REQUIRE(events.size() == 1);
+    CHECK(same(events[0], 'b', 1, false, false));
+    recorder.clear();
 
     // The next click is the device's, press and release; a move another program
     // injects leaves the cursor where it is; the wheel is the device's.
@@ -348,6 +352,8 @@ TEST_CASE("Windows capture: shortcuts are seen, and a grab takes clicks and keep
     send_mouse(MOUSEEVENTF_LEFTUP);
     send_mouse(MOUSEEVENTF_MOVE, 40, 25);
     send_mouse(MOUSEEVENTF_WHEEL, 0, 0, static_cast<DWORD>(WHEEL_DELTA));
+    events = recorder.wait(3);
+    std::this_thread::sleep_for(milliseconds(300));
     events = recorder.wait(3);
     INFO(describe(events));
     REQUIRE(events.size() == 3);
@@ -358,6 +364,16 @@ TEST_CASE("Windows capture: shortcuts are seen, and a grab takes clicks and keep
     GetCursorPos(&still);
     CHECK(still.x == parked.x);
     CHECK(still.y == parked.y);
+
+    // Keys another program injects go on to the computer and are seen as its.
+    recorder.clear();
+    send_key(0x2A, true);
+    send_key(0x2A, false);
+    events = recorder.wait(2);
+    INFO(describe(events));
+    REQUIRE(events.size() == 2);
+    CHECK(same(events[0], 'k', 0xE1, true, false));
+    CHECK(same(events[1], 'k', 0xE1, false, false));
 
     on_loop([&] {
         capture->release();
@@ -376,6 +392,11 @@ TEST_CASE("Windows capture: shortcuts are seen, and a grab takes clicks and keep
     send_mouse(MOUSEEVENTF_LEFTUP);
     REQUIRE(on_loop([&] { return capture->grab(); }));
     std::this_thread::sleep_for(milliseconds(300));
+    events = recorder.wait(2);
+    INFO(describe(events));
+    // The release is the computer's, seen once, whichever way it came.
+    REQUIRE(events.size() == 2);
+    CHECK(same(events[1], 'b', 1, false, false));
     recorder.clear();
     send_mouse(MOUSEEVENTF_LEFTDOWN);
     send_mouse(MOUSEEVENTF_LEFTUP);
