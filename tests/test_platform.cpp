@@ -260,6 +260,28 @@ UINT send_mouse(const DWORD flags, const LONG dx = 0, const LONG dy = 0, const D
     return SendInput(1, &input, sizeof input);
 }
 
+std::string describe(const std::vector<Event>& events) {
+    std::string text;
+    for (const Event& event : events) {
+        text += event.kind;
+        text += std::to_string(event.code);
+        text += event.down ? "v" : "^";
+        text += event.grabbed ? "G " : "  ";
+    }
+    return text;
+}
+
+// Stops the loop and joins it however the test ends.
+struct Loop {
+    Capture& capture;
+    std::thread thread;
+    ~Loop() {
+        capture.stop();
+        if (thread.joinable())
+            thread.join();
+    }
+};
+
 bool same(const Event& event, const char kind, const unsigned code, const bool down,
           const bool grabbed) {
     return event.kind == kind && event.code == code && event.down == down &&
@@ -272,10 +294,10 @@ TEST_CASE("Windows capture: shortcuts are seen, and a grab takes clicks and keep
     Recorder recorder;
     std::unique_ptr<Capture> capture = make_capture();
     std::promise<std::string> started;
-    std::thread loop([&] {
-        started.set_value(capture->start(recorder));
-        capture->run();
-    });
+    Loop loop{*capture, std::thread([&] {
+                  started.set_value(capture->start(recorder));
+                  capture->run();
+              })};
     REQUIRE(started.get_future().get().empty());
     std::this_thread::sleep_for(milliseconds(200));
     const auto on_loop = [&](std::function<bool()> task) {
@@ -287,14 +309,13 @@ TEST_CASE("Windows capture: shortcuts are seen, and a grab takes clicks and keep
     // While the computer has the input, Raw Input sees keys: Shift+F12.
     if (send_key(0x2A, true) == 0) {
         MESSAGE("SendInput is blocked here: the capture test is skipped");
-        capture->stop();
-        loop.join();
         return;
     }
     send_key(0x58, true);
     send_key(0x58, false);
     send_key(0x2A, false);
     std::vector<Event> events = recorder.wait(4);
+    INFO(describe(events));
     REQUIRE(events.size() == 4);
     CHECK(same(events[0], 'k', 0xE1, true, false));
     CHECK(same(events[1], 'k', 0x45, true, false));
@@ -318,6 +339,7 @@ TEST_CASE("Windows capture: shortcuts are seen, and a grab takes clicks and keep
     recorder.clear();
     send_mouse(MOUSEEVENTF_LEFTUP);
     std::this_thread::sleep_for(milliseconds(300));
+    INFO(describe(recorder.wait(0)));
     CHECK(recorder.wait(0).empty());
 
     // The next click is the device's, press and release; a move another program
@@ -327,6 +349,7 @@ TEST_CASE("Windows capture: shortcuts are seen, and a grab takes clicks and keep
     send_mouse(MOUSEEVENTF_MOVE, 40, 25);
     send_mouse(MOUSEEVENTF_WHEEL, 0, 0, static_cast<DWORD>(WHEEL_DELTA));
     events = recorder.wait(3);
+    INFO(describe(events));
     REQUIRE(events.size() == 3);
     CHECK(same(events[0], 'b', 1, true, true));
     CHECK(same(events[1], 'b', 1, false, true));
@@ -357,6 +380,7 @@ TEST_CASE("Windows capture: shortcuts are seen, and a grab takes clicks and keep
     send_mouse(MOUSEEVENTF_LEFTDOWN);
     send_mouse(MOUSEEVENTF_LEFTUP);
     events = recorder.wait(2);
+    INFO(describe(events));
     REQUIRE(events.size() == 2);
     CHECK(same(events[0], 'b', 1, true, true));
     CHECK(same(events[1], 'b', 1, false, true));
@@ -365,8 +389,6 @@ TEST_CASE("Windows capture: shortcuts are seen, and a grab takes clicks and keep
         return true;
     });
 
-    capture->stop();
-    loop.join();
 }
 
 #endif

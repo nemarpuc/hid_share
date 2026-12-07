@@ -348,8 +348,11 @@ class WindowsCapture final : public Capture {
             return false;
         // A move another program injected is swallowed and not sent: the parked
         // cursor stays put. Its clicks and wheel are the device's, as mouse
-        // software (button remapping) sends them that way.
-        const bool injected = (info.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0;
+        // software (button remapping) sends them that way, unless a program
+        // with lower rights than this one made them: those are only swallowed.
+        if ((info.flags & LLMHF_LOWER_IL_INJECTED) != 0)
+            return true;
+        const bool injected = (info.flags & LLMHF_INJECTED) != 0;
         const auto press = [&](const unsigned button, const bool down) {
             if (buttons_.computer_release(button, down))
                 return false;
