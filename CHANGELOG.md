@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Linux: the cursor on the device froze for about 0.2 s every 2 seconds. The keyboard and mouse backend reopened every event node (24 here, 4-12 ms each) on the thread that forwards the mouse. A node found to be neither a mouse nor a keyboard is now left alone until it goes away.
+
 ## 0.8.4 - 2026-12-07
 
 - Windows: with display scaling above 100 % the mouse on the device drifted to the right and down on every move: the daemon now uses real pixels (per-monitor DPI aware), as the mouse hook does.

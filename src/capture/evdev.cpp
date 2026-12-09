@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <linux/input.h>
 #include <poll.h>
+#include <set>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
@@ -131,9 +132,16 @@ class EvdevCapture final : public Capture {
 
     void scan(bool* denied) {
         std::error_code ignored;
+        // Opening an event node takes milliseconds, and this runs on the thread that
+        // forwards the mouse: a node found to be neither a mouse nor a keyboard is
+        // not opened again until it goes away.
+        std::set<std::string> present;
         for (const auto& entry : std::filesystem::directory_iterator("/dev/input", ignored)) {
             const std::string path = entry.path().string();
-            if (entry.path().filename().string().rfind("event", 0) != 0 ||
+            if (entry.path().filename().string().rfind("event", 0) != 0)
+                continue;
+            present.insert(path);
+            if (rejected_.count(path) != 0 ||
                 std::any_of(devices_.begin(), devices_.end(),
                             [&](const Device& device) { return device.path == path; }))
                 continue;
@@ -154,6 +162,7 @@ class EvdevCapture final : public Capture {
                 keyboard = has_bit(keys, code);
             if (!mouse && !keyboard) {
                 close(fd);
+                rejected_.insert(path);
                 continue;
             }
             Device device;
@@ -163,6 +172,8 @@ class EvdevCapture final : public Capture {
             if (grabbed_)
                 take(devices_.back());
         }
+        for (auto it = rejected_.begin(); it != rejected_.end();)
+            it = present.count(*it) != 0 ? std::next(it) : rejected_.erase(it);
     }
 
     // A device another program holds already (a key remapper) is left to it:
@@ -272,6 +283,8 @@ class EvdevCapture final : public Capture {
     // grab() was asked for; and the devices are taken.
     bool wanted_{};
     bool grabbed_{};
+    // Event nodes that are neither a mouse nor a keyboard.
+    std::set<std::string> rejected_;
     TaskQueue tasks_;
     std::atomic<bool> stopping_{};
 };
