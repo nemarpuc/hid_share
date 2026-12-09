@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.5 - 2026-12-10
 
 - Linux: the cursor on the device froze for about 0.2 s every 2 seconds. The keyboard and mouse backend reopened every event node (24 here, 4-12 ms each) on the thread that forwards the mouse. A node found to be neither a mouse nor a keyboard is now left alone until it goes away.
 
