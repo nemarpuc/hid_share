@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.6 - 2026-12-30
 
 - Windows: two-finger touchpad scrolling could scroll the window on this computer instead of the device.
 - Windows: the input hooks were reinstalled again and again while the mouse moved, with a gap each time in which input reached this computer. They are now reinstalled only when one is gone, and without a gap.
