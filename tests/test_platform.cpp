@@ -336,12 +336,15 @@ TEST_CASE("Windows capture: shortcuts are seen, and a grab takes clicks and keep
     GetCursorPos(&parked);
     CHECK(parked.x == GetSystemMetrics(SM_CXSCREEN) / 2);
     CHECK(parked.y == GetSystemMetrics(SM_CYSCREEN) / 2);
-    // This process's own window lies under the parked cursor, for touchpad scrolls.
-    const HWND under = WindowFromPoint(parked);
+    // This process's own window lies under the parked cursor, for touchpad
+    // scrolls. (A system screen, such as the one over a CI desktop on ARM64,
+    // can still lie above any program's window.)
+    const HWND under = FindWindowA("hid_share_catcher", nullptr);
     REQUIRE(under != nullptr);
-    char type[32]{};
-    GetClassNameA(under, type, sizeof type);
-    CHECK(std::string(type) == "hid_share_catcher");
+    CHECK(IsWindowVisible(under) != FALSE);
+    RECT area{};
+    GetWindowRect(under, &area);
+    CHECK(PtInRect(&area, parked) != FALSE);
     // A wheel message that reaches it was not swallowed by a hook: the device's.
     recorder.clear();
     PostMessageA(under, WM_MOUSEWHEEL, MAKEWPARAM(0, 30), 0);
@@ -390,6 +393,7 @@ TEST_CASE("Windows capture: shortcuts are seen, and a grab takes clicks and keep
         capture->release();
         return true;
     });
+    CHECK(IsWindowVisible(under) == FALSE);
     POINT back{};
     GetCursorPos(&back);
     CHECK(back.x == start.x);
