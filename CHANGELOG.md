@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Windows: two-finger touchpad scrolling could scroll the window on this computer instead of the device.
+- Windows: the input hooks were reinstalled again and again while the mouse moved, with a gap each time in which input reached this computer. They are now reinstalled only when one is gone, and without a gap.
+- Windows: a cursor moved by something else while a device had the input made the device's pointer drift on every move after.
+- Windows: the daemon runs at high priority and opts out of power throttling.
+- Touchpad scrolling starts after half a notch instead of a whole one, and turning around is no longer delayed.
+
 ## 0.8.5 - 2026-12-10
 
 - Linux: the cursor on the device froze for about 0.2 s every 2 seconds. The keyboard and mouse backend reopened every event node (24 here, 4-12 ms each) on the thread that forwards the mouse. A node found to be neither a mouse nor a keyboard is now left alone until it goes away.

@@ -2,12 +2,31 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "third_party/doctest.h"
 
+#include "held.hpp"
 #include "hid_share/config.hpp"
 #include "hid_share/ini_edit.hpp"
 #include "hid_share/keymap.hpp"
-#include "held.hpp"
+#include "hid_share/scroll.hpp"
 
 using namespace hids;
+
+TEST_CASE("touchpad fractions become whole notches early and turn around at once") {
+    Notches notches;
+    // A quarter notch is not enough, half a notch is one; nothing is lost.
+    CHECK(notches.take(0.25) == 0);
+    CHECK(notches.take(0.25) == 1);
+    CHECK(notches.take(0.25) == 0);
+    CHECK(notches.take(0.5) == 0);
+    CHECK(notches.take(0.25) == 1);
+    // What one direction left over does not delay the other.
+    CHECK(notches.take(0.25) == 0);
+    CHECK(notches.take(-0.5) == -1);
+    // A wheel's whole notches go through as they are.
+    notches.reset();
+    CHECK(notches.take(1.0) == 1);
+    CHECK(notches.take(-1.0) == -1);
+    CHECK(notches.take(0.0) == 0);
+}
 
 TEST_CASE("a device file needs only what it changes") {
     DeviceConfig device;

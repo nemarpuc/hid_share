@@ -8,6 +8,12 @@
 // have taken it. The hooks are installed afresh on every switch, so one that
 // Windows removed (LowLevelHooksTimeout) is back the next time.
 //
+// Two-finger touchpad scrolling does not reach the hooks while the window under
+// the cursor handles the touchpad itself (DirectManipulation). While a device
+// has the input a small, all but invisible window of this thread therefore lies
+// under the parked cursor; a wheel message that reaches it was not swallowed by
+// a hook, and is the device's.
+//
 // Raw Input still sees what the hooks swallow, and may see it before the hook
 // does, so while a device has the input only the hooks report. Raw Input then
 // serves two things: a release Windows had queued before the switch (it went
@@ -141,6 +147,8 @@ class WindowsCapture final : public Capture {
   public:
     ~WindowsCapture() override {
         unhook();
+        if (catcher_ != nullptr)
+            DestroyWindow(catcher_);
         if (window_ != nullptr)
             DestroyWindow(window_);
         instance_ = nullptr;
@@ -172,6 +180,7 @@ class WindowsCapture final : public Capture {
         devices[1] = {0x01, 0x02, RIDEV_INPUTSINK, window_}; // mouse
         if (!RegisterRawInputDevices(devices, 2, sizeof(RAWINPUTDEVICE)))
             return "Raw Input could not be registered";
+        create_catcher();
         return {};
     }
 
@@ -186,7 +195,10 @@ class WindowsCapture final : public Capture {
         GetCursorPos(&before_);
         parked_ = {GetSystemMetrics(SM_CXSCREEN) / 2, GetSystemMetrics(SM_CYSCREEN) / 2};
         SetCursorPos(parked_.x, parked_.y);
+        show_catcher();
+        mouse_tick_ = key_tick_ = GetTickCount64();
         if (!hook()) {
+            hide_catcher();
             SetCursorPos(before_.x, before_.y);
             return false;
         }
@@ -203,6 +215,7 @@ class WindowsCapture final : public Capture {
         }
         grabbed_ = false;
         unhook();
+        hide_catcher();
         SetCursorPos(before_.x, before_.y);
     }
 
@@ -235,15 +248,51 @@ class WindowsCapture final : public Capture {
     }
 
   private:
+    // The new hooks go in before the old ones come out, so no event slips
+    // through to the computer. The newest runs first and swallows.
     bool hook() {
-        unhook();
         const HINSTANCE module = GetModuleHandleA(nullptr);
-        mouse_hook_ = SetWindowsHookExA(WH_MOUSE_LL, mouse_proc, module, 0);
-        keyboard_hook_ = SetWindowsHookExA(WH_KEYBOARD_LL, keyboard_proc, module, 0);
-        if (mouse_hook_ != nullptr && keyboard_hook_ != nullptr)
-            return true;
+        const HHOOK mouse = SetWindowsHookExA(WH_MOUSE_LL, mouse_proc, module, 0);
+        const HHOOK keyboard = SetWindowsHookExA(WH_KEYBOARD_LL, keyboard_proc, module, 0);
+        if (mouse == nullptr || keyboard == nullptr) {
+            if (mouse != nullptr)
+                UnhookWindowsHookEx(mouse);
+            if (keyboard != nullptr)
+                UnhookWindowsHookEx(keyboard);
+            return false;
+        }
         unhook();
-        return false;
+        mouse_hook_ = mouse;
+        keyboard_hook_ = keyboard;
+        return true;
+    }
+
+    void create_catcher() {
+        WNDCLASSA catcher_class{};
+        catcher_class.lpfnWndProc = window_proc;
+        catcher_class.hInstance = GetModuleHandleA(nullptr);
+        catcher_class.lpszClassName = "hid_share_catcher";
+        catcher_class.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        RegisterClassA(&catcher_class);
+        catcher_ =
+            CreateWindowExA(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                            catcher_class.lpszClassName, "hid_share", WS_POPUP, 0, 0, 0, 0, nullptr,
+                            nullptr, catcher_class.hInstance, nullptr);
+        // Alpha 0 would let input through to the window below.
+        if (catcher_ != nullptr)
+            SetLayeredWindowAttributes(catcher_, 0, 1, LWA_ALPHA);
+    }
+
+    void show_catcher() {
+        constexpr int half = 16;
+        if (catcher_ != nullptr)
+            SetWindowPos(catcher_, HWND_TOPMOST, parked_.x - half, parked_.y - half, 2 * half,
+                         2 * half, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+
+    void hide_catcher() {
+        if (catcher_ != nullptr)
+            ShowWindow(catcher_, SW_HIDE);
     }
 
     void unhook() {
@@ -293,8 +342,8 @@ class WindowsCapture final : public Capture {
     // Raw Input saw an event while a device has the input. The hooks should see
     // it too, before or just after; if they have not within a moment, Windows
     // removed them, and they are put back.
-    void noticed_raw() {
-        raw_tick_ = GetTickCount64();
+    void noticed_raw(ULONGLONG& raw_tick) {
+        raw_tick = GetTickCount64();
         if (!timer_)
             timer_ = SetTimer(window_, check_timer, 250, nullptr) != 0;
     }
@@ -302,7 +351,11 @@ class WindowsCapture final : public Capture {
     void check_hooks() {
         KillTimer(window_, check_timer);
         timer_ = false;
-        if (grabbed_ && last_hook_ < raw_tick_)
+        // A hook that is there ran at about the same time as Raw Input saw the
+        // event; the two times may differ by a clock tick or a little more.
+        constexpr ULONGLONG slack = 100;
+        if (grabbed_ &&
+            (raw_mouse_tick_ > mouse_tick_ + slack || raw_key_tick_ > key_tick_ + slack))
             static_cast<void>(hook());
     }
 
@@ -332,7 +385,7 @@ class WindowsCapture final : public Capture {
                 if (before_grab() && keys_.queued_release(code, down))
                     on_key_code(code, false, false);
                 else
-                    noticed_raw();
+                    noticed_raw(raw_key_tick_);
                 return;
             }
             on_key_code(code, down, false);
@@ -364,7 +417,7 @@ class WindowsCapture final : public Capture {
                 }
             }
             if (grabbed_)
-                noticed_raw();
+                noticed_raw(raw_mouse_tick_);
         }
     }
 
@@ -376,7 +429,23 @@ class WindowsCapture final : public Capture {
             instance_->check_hooks();
             return 0;
         }
+        if (instance_ != nullptr && window == instance_->catcher_ && window != nullptr) {
+            if (message == WM_MOUSEACTIVATE)
+                return MA_NOACTIVATE;
+            if ((message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL) && instance_->grabbed_) {
+                instance_->on_wheel(message, GET_WHEEL_DELTA_WPARAM(wparam));
+                return 0;
+            }
+        }
         return DefWindowProcA(window, message, wparam, lparam);
+    }
+
+    void on_wheel(const WPARAM message, const int delta) {
+        const double notches = delta / double{WHEEL_DELTA};
+        if (message == WM_MOUSEWHEEL)
+            handler_->scroll(notches, 0.0);
+        else
+            handler_->scroll(0.0, notches);
     }
 
     // True when the event was taken and must not reach Windows.
@@ -403,10 +472,17 @@ class WindowsCapture final : public Capture {
         case WM_MOUSEMOVE: {
             if (injected)
                 return true;
-            const int dx = info.pt.x - parked_.x;
-            const int dy = info.pt.y - parked_.y;
+            // pt is where this move would take the cursor from where it is now,
+            // which is not the parked point if something else moved it: put it
+            // back, or every later move would carry the difference.
+            POINT at = parked_;
+            GetCursorPos(&at);
+            const int dx = info.pt.x - at.x;
+            const int dy = info.pt.y - at.y;
             if (dx != 0 || dy != 0)
                 handler_->motion(dx, dy);
+            if (at.x != parked_.x || at.y != parked_.y)
+                SetCursorPos(parked_.x, parked_.y);
             return true;
         }
         case WM_LBUTTONDOWN:
@@ -422,10 +498,8 @@ class WindowsCapture final : public Capture {
         case WM_XBUTTONUP:
             return press(HIWORD(info.mouseData) == XBUTTON1 ? 4U : 5U, message == WM_XBUTTONDOWN);
         case WM_MOUSEWHEEL:
-            handler_->scroll(static_cast<short>(HIWORD(info.mouseData)) / double{WHEEL_DELTA}, 0.0);
-            return true;
         case WM_MOUSEHWHEEL:
-            handler_->scroll(0.0, static_cast<short>(HIWORD(info.mouseData)) / double{WHEEL_DELTA});
+            on_wheel(message, GET_WHEEL_DELTA_WPARAM(info.mouseData));
             return true;
         default:
             return true;
@@ -461,7 +535,7 @@ class WindowsCapture final : public Capture {
 
     static LRESULT CALLBACK mouse_proc(const int code, const WPARAM wparam, const LPARAM lparam) {
         if (code == HC_ACTION && instance_ != nullptr)
-            instance_->last_hook_ = GetTickCount64();
+            instance_->mouse_tick_ = GetTickCount64();
         if (code == HC_ACTION && instance_ != nullptr &&
             instance_->on_mouse(wparam, *reinterpret_cast<const MSLLHOOKSTRUCT*>(lparam)))
             return 1;
@@ -471,7 +545,7 @@ class WindowsCapture final : public Capture {
     static LRESULT CALLBACK keyboard_proc(const int code, const WPARAM wparam,
                                           const LPARAM lparam) {
         if (code == HC_ACTION && instance_ != nullptr)
-            instance_->last_hook_ = GetTickCount64();
+            instance_->key_tick_ = GetTickCount64();
         if (code == HC_ACTION && instance_ != nullptr &&
             instance_->on_key(wparam, *reinterpret_cast<const KBDLLHOOKSTRUCT*>(lparam)))
             return 1;
@@ -483,6 +557,7 @@ class WindowsCapture final : public Capture {
     CaptureHandler* handler_{};
     DWORD thread_{};
     HWND window_{};
+    HWND catcher_{};
     HHOOK mouse_hook_{};
     HHOOK keyboard_hook_{};
     std::atomic<bool> grabbed_{};
@@ -492,8 +567,10 @@ class WindowsCapture final : public Capture {
     Held<9> buttons_;
     // When the input was taken (GetTickCount), and the hook check's state.
     DWORD grab_time_{};
-    ULONGLONG last_hook_{};
-    ULONGLONG raw_tick_{};
+    ULONGLONG mouse_tick_{};
+    ULONGLONG key_tick_{};
+    ULONGLONG raw_mouse_tick_{};
+    ULONGLONG raw_key_tick_{};
     bool timer_{};
     std::mutex mutex_;
     std::vector<std::function<void()>> tasks_;

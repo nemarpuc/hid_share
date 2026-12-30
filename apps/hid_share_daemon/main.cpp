@@ -325,6 +325,19 @@ static void use_real_pixels() {
 }
 #endif
 
+#ifdef _WIN32
+// The process that forwards input runs ahead of a busy game, the USB library's
+// own threads included, and is never slowed down to save power (Windows 11
+// does that to processes without a visible window).
+static void favour_input() {
+    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    PROCESS_POWER_THROTTLING_STATE state{};
+    state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof state);
+}
+#endif
+
 int main(const int argc, char** argv) {
 #ifdef _WIN32
     use_real_pixels();
@@ -333,8 +346,12 @@ int main(const int argc, char** argv) {
         std::puts("hid_share_daemon " HID_SHARE_VERSION);
         return 0;
     }
-    if (argc > 1 && std::strcmp(argv[1], "--worker") == 0)
+    if (argc > 1 && std::strcmp(argv[1], "--worker") == 0) {
+#ifdef _WIN32
+        favour_input();
+#endif
         return run_worker();
+    }
     if (argc > 1) {
         std::puts("usage: hid_share_daemon [--version]\n"
                   "Runs in the background; control it with hid_share or hid_share_gui.");

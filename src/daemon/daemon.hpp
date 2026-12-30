@@ -3,6 +3,7 @@
 
 #include "hid_share/config.hpp"
 #include "hid_share/keymap.hpp"
+#include "hid_share/scroll.hpp"
 
 #include "capture.hpp"
 #include "hub.hpp"
@@ -127,8 +128,8 @@ class Daemon final : public CaptureHandler {
     uint16_t swallowed_{};
     double fraction_x_{};
     double fraction_y_{};
-    double fraction_wheel_{};
-    double fraction_pan_{};
+    Notches wheel_;
+    Notches pan_;
     // The device whose shortcut the next key press becomes; -1 when none.
     int learning_{-1};
 

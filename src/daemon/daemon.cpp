@@ -651,7 +651,9 @@ std::string Daemon::enter(const size_t index) {
         return "error=the system did not give up the keyboard and mouse";
     }
     active_ = static_cast<int>(index);
-    fraction_x_ = fraction_y_ = fraction_wheel_ = fraction_pan_ = 0.0;
+    fraction_x_ = fraction_y_ = 0.0;
+    wheel_.reset();
+    pan_.reset();
     log_line("input -> " + one_line(label_of(device.config)));
     publish_status();
     return "ok";
@@ -809,15 +811,10 @@ void Daemon::scroll(const double wheel, const double pan) {
     const Device& device = devices_[static_cast<size_t>(active_)];
     if (device.link < 0)
         return;
-    fraction_wheel_ += wheel;
-    fraction_pan_ += pan;
-    const double whole_wheel = std::trunc(fraction_wheel_);
-    const double whole_pan = std::trunc(fraction_pan_);
-    fraction_wheel_ -= whole_wheel;
-    fraction_pan_ -= whole_pan;
-    if (whole_wheel != 0.0 || whole_pan != 0.0)
-        hub_.sink(device.link)
-            .scroll(static_cast<int32_t>(whole_wheel), static_cast<int32_t>(whole_pan));
+    const int32_t whole_wheel = wheel_.take(wheel);
+    const int32_t whole_pan = pan_.take(pan);
+    if (whole_wheel != 0 || whole_pan != 0)
+        hub_.sink(device.link).scroll(whole_wheel, whole_pan);
 }
 
 void Daemon::lost() {
