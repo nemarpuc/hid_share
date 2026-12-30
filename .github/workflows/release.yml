@@ -109,7 +109,7 @@ jobs:
             echo "${{ matrix.aoahid_sha256 }}  ${archives[0]}" | shasum -a 256 -c -
           fi
           if [ "${{ matrix.platform }}" = "windows" ]; then
-            unzip -q "${archives[0]}"
+            7z x -y "${archives[0]}" > /dev/null
           else
             tar -xzf "${archives[0]}"
           fi
@@ -145,7 +145,7 @@ jobs:
             echo "${{ matrix.mimusb_sha256 }}  ${archives[0]}" | shasum -a 256 -c -
           fi
           if [ "${{ matrix.platform }}" = "windows" ]; then
-            unzip -q "${archives[0]}"
+            7z x -y "${archives[0]}" > /dev/null
           else
             tar -xzf "${archives[0]}"
           fi
